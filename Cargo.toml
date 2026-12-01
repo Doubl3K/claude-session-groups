@@ -1,0 +1,17 @@
+[package]
+name = "claude-project-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal dashboard for Claude Code background sessions, in groups you choose"
+
+[dependencies]
+libc = "0.2.191"
+portable-pty = "0.9.0"
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = "0.15"
+
+[profile.release]
+lto = true
+strip = true
