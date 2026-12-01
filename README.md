@@ -4,12 +4,18 @@ A fast terminal dashboard for your Claude Code sessions. You decide the groups,
 not the directory a session happens to run in.
 Written in Rust; it needs the `claude` CLI at run time. Tested on WSL only.
 
+The repo is private, so sign in first on a new device (`gh auth login`).
+
 ```bash
-git clone https://github.com/Doubl3K/claude-project-manager.git
-cd claude-project-manager
+gh repo clone Doubl3K/claude-session-groups
+cd claude-session-groups
 cargo install --path .
 claude-project-manager
 ```
+
+The config (`~/.config/claude-project-manager/config.json`) is per device: copy it
+over to bring your groups along. Session ids differ between devices, so groups
+only match sessions that exist on both.
 
 ## Keys
 
