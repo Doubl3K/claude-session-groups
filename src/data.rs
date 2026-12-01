@@ -5,9 +5,10 @@
 //! slower `claude agents --json` fills in whatever the files do not provide.
 
 use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
@@ -17,6 +18,7 @@ use crate::config::home;
 
 const FILE_INTERVAL: Duration = Duration::from_millis(500);
 const CLI_INTERVAL: Duration = Duration::from_secs(5);
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(700);
 /// Claude's prompt cache lives about five minutes after the last request.
 const WARM_MS: u64 = 5 * 60 * 1000;
 
@@ -36,6 +38,10 @@ pub struct Session {
     pub active: u64,
     /// What the session is about or last said, for the preview.
     pub detail: String,
+    /// The conversation file, when the job records it.
+    pub transcript: Option<PathBuf>,
+    /// Looks the conversation file up when `transcript` is not known.
+    pub session_id: Option<String>,
 }
 
 impl Session {
@@ -64,7 +70,32 @@ pub enum Msg {
     Files(Vec<Session>),
     Cli(Result<Vec<Session>, String>),
     Started(Result<String, String>),
+    /// The last messages of one session's conversation.
+    Preview {
+        key: String,
+        messages: Vec<Message>,
+    },
+    Removed {
+        key: String,
+        name: String,
+        result: Result<(), String>,
+    },
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Role {
+    User,
+    Claude,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub role: Role,
+    pub text: String,
+}
+
+/// How many messages the preview shows.
+pub const PREVIEW_MESSAGES: usize = 5;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +106,7 @@ struct StateFile {
     name: Option<String>,
     created_at: Option<String>,
     detail: Option<String>,
+    link_scan_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +138,8 @@ fn parse_state(id: &str, text: &str) -> Option<Session> {
         started: 0,
         active: 0,
         detail: file.detail.unwrap_or_default(),
+        transcript: file.link_scan_path.map(PathBuf::from),
+        session_id: None,
     })
 }
 
@@ -116,7 +150,7 @@ fn parse_cli(json: &str) -> Result<Vec<Session>, String> {
         .filter_map(|e| {
             let key =
                 e.id.clone()
-                    .or(e.session_id)
+                    .or(e.session_id.clone())
                     .or(e.pid.map(|p| p.to_string()))?;
             Some(Session {
                 name: e.name.unwrap_or_else(|| key.clone()),
@@ -129,6 +163,8 @@ fn parse_cli(json: &str) -> Result<Vec<Session>, String> {
                 started: e.started_at.unwrap_or(0),
                 active: 0,
                 detail: String::new(),
+                transcript: None,
+                session_id: e.session_id,
             })
         })
         .collect())
@@ -222,6 +258,157 @@ pub fn start(dir: &str, task: &str) -> Result<String, String> {
     Ok(plain(&out).split(' ').take(3).collect::<Vec<_>>().join(" "))
 }
 
+/// Removes a background session with `claude rm`, which keeps the conversation and
+/// refuses when a worktree still holds work that is not pushed. Never forced.
+pub fn remove(id: &str) -> Result<(), String> {
+    claude(&["rm", id], None).map(|_| ())
+}
+
+/// Texts Claude Code writes into the conversation for itself, not for people.
+const MACHINE_TEXT: &[&str] = &[
+    "<local-command-",
+    "<command-",
+    "<system-reminder",
+    "<task-notification",
+    "<bash-",
+    "<user-prompt-submit-hook",
+];
+
+/// One conversation message, or `None` for everything else in the file: tool calls
+/// and results, thinking, attachments, bookkeeping and Claude Code's own notices.
+fn parse_message(line: &[u8]) -> Option<Message> {
+    let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if entry["isSidechain"] == true || entry["isMeta"] == true {
+        return None;
+    }
+    let role = match entry["type"].as_str()? {
+        "user" => Role::User,
+        "assistant" => Role::Claude,
+        _ => return None,
+    };
+    let text = match &entry["message"]["content"] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim();
+    if text.is_empty() || MACHINE_TEXT.iter().any(|prefix| text.starts_with(prefix)) {
+        return None;
+    }
+    Some(Message {
+        role,
+        text: text.into(),
+    })
+}
+
+/// The last `count` messages of a conversation file, oldest first. Only the end of the
+/// file is read, since transcripts reach hundreds of megabytes; the window grows until
+/// enough messages are in it.
+pub fn recent_messages(path: &Path, count: usize) -> Vec<Message> {
+    const START: u64 = 256 * 1024;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    let mut window = START;
+    loop {
+        let start = len.saturating_sub(window);
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut bytes).is_err() {
+            return Vec::new();
+        }
+        // a window that begins mid-line drops that partial first line
+        let text = if start > 0 {
+            bytes.splitn(2, |b| *b == b'\n').nth(1).unwrap_or_default()
+        } else {
+            &bytes[..]
+        };
+        let mut found: Vec<Message> = text
+            .split(|b| *b == b'\n')
+            .rev()
+            .filter_map(parse_message)
+            .take(count)
+            .collect();
+        if found.len() == count || start == 0 || window >= LIMIT {
+            found.reverse();
+            return found;
+        }
+        window *= 4;
+    }
+}
+
+/// Which conversation to show.
+#[derive(Clone, PartialEq)]
+pub struct PreviewJob {
+    pub key: String,
+    pub transcript: Option<PathBuf>,
+    pub session_id: Option<String>,
+}
+
+impl PreviewJob {
+    fn path(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.transcript {
+            return Some(path.clone());
+        }
+        let name = format!("{}.jsonl", self.session_id.as_ref()?);
+        let projects = claude_dir().join("projects");
+        fs::read_dir(projects)
+            .ok()?
+            .flatten()
+            .map(|dir| dir.path().join(&name))
+            .find(|path| path.is_file())
+    }
+}
+
+fn claude_dir() -> PathBuf {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(&home()).join(".claude"))
+}
+
+/// Keeps the preview of the wanted session current: reads it when it is asked for and
+/// again whenever its file changes. `None` means nothing is selected.
+pub fn watch_preview(jobs: Receiver<Option<PreviewJob>>, tx: Sender<Msg>) {
+    thread::spawn(move || {
+        let mut job: Option<PreviewJob> = None;
+        let mut seen: Option<Option<(SystemTime, u64)>> = None;
+        loop {
+            match jobs.recv_timeout(PREVIEW_INTERVAL) {
+                Ok(next) => {
+                    job = next;
+                    seen = None;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            let Some(job) = &job else { continue };
+            let path = job.path();
+            let stamp = path
+                .as_ref()
+                .and_then(|p| fs::metadata(p).ok())
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            if seen == Some(stamp) {
+                continue;
+            }
+            seen = Some(stamp);
+            let messages = match (&path, stamp) {
+                (Some(path), Some(_)) => recent_messages(path, PREVIEW_MESSAGES),
+                _ => Vec::new(),
+            };
+            let key = job.key.clone();
+            if tx.send(Msg::Preview { key, messages }).is_err() {
+                return;
+            }
+        }
+    });
+}
+
 /// One line of text without ANSI colour codes.
 fn plain(text: &str) -> String {
     let mut out = String::new();
@@ -308,6 +495,91 @@ mod tests {
         assert_eq!(scan(&jobs, &first), first);
         assert_eq!(first.len(), 1);
         fs::remove_dir_all(jobs).unwrap();
+    }
+
+    fn user(text: &str) -> String {
+        serde_json::json!({"type":"user","message":{"role":"user","content":text}}).to_string()
+    }
+
+    fn claude_says(text: &str) -> String {
+        serde_json::json!({"type":"assistant","message":{"role":"assistant",
+            "content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":text},
+                       {"type":"tool_use","name":"Bash"}]}})
+        .to_string()
+    }
+
+    #[test]
+    fn keeps_conversation_messages_and_drops_everything_else() {
+        let kept = |line: &str| parse_message(line.as_bytes());
+        assert_eq!(
+            kept(&user("  hello  ")),
+            Some(Message {
+                role: Role::User,
+                text: "hello".into()
+            })
+        );
+        let reply = kept(&claude_says("done!")).unwrap();
+        assert_eq!((reply.role, reply.text.as_str()), (Role::Claude, "done!"));
+
+        let result =
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"x"}]}}"#;
+        let thinking =
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]}}"#;
+        let meta = r#"{"type":"user","isMeta":true,"message":{"content":"x"}}"#;
+        let side = r#"{"type":"user","isSidechain":true,"message":{"content":"x"}}"#;
+        let notice =
+            user("<local-command-caveat>Caveat: the messages below</local-command-caveat>");
+        let command = user("<command-name>/clear</command-name>");
+        for noise in [
+            result,
+            thinking,
+            meta,
+            side,
+            &notice,
+            &command,
+            r#"{"type":"attachment"}"#,
+            r#"{"type":"mode","mode":"auto"}"#,
+            "not json",
+            "",
+            r#"{"type":"user","message":{"content":"   "}}"#,
+        ] {
+            assert_eq!(kept(noise), None, "{noise}");
+        }
+    }
+
+    #[test]
+    fn reads_the_last_messages_even_far_from_the_end_of_a_big_file() {
+        let dir = env::temp_dir().join(format!("cp-msgs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let mut lines: Vec<String> = (0..8).map(|i| user(&format!("message {i}"))).collect();
+        // enough tool traffic after them to push the messages out of the first window
+        let filler = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":""#
+            .to_string()
+            + &"x".repeat(20_000)
+            + r#""}]}}"#;
+        lines.extend(std::iter::repeat_n(filler, 40));
+        lines.push(claude_says("the very last one"));
+        lines.push(r#"{"type":"user","mess"#.into()); // half-written line at the end
+        fs::write(&path, lines.join("\n")).unwrap();
+
+        let found = recent_messages(&path, 5);
+        let texts: Vec<&str> = found.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "message 4",
+                "message 5",
+                "message 6",
+                "message 7",
+                "the very last one"
+            ]
+        );
+        assert_eq!(recent_messages(&dir.join("missing.jsonl"), 5), []);
+        let few = dir.join("few.jsonl");
+        fs::write(&few, user("only one")).unwrap();
+        assert_eq!(recent_messages(&few, 5).len(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

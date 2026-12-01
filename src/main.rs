@@ -19,13 +19,15 @@ use std::time::Duration;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
 use app::{App, Effect};
-use data::Msg;
+use data::{Msg, PreviewJob};
 
 fn main() -> ExitCode {
     let path = config::config_path();
@@ -37,10 +39,11 @@ fn main() -> ExitCode {
         }
     };
     let result = ratatui::try_init().and_then(|mut terminal| {
-        execute!(stdout(), EnableBracketedPaste)?;
+        // the mouse is reported so that hovering a blinking row can stop it
+        execute!(stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         run(&mut terminal, app)
     });
-    let _ = execute!(stdout(), DisableBracketedPaste);
+    let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -55,39 +58,90 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     data::watch_files(tx.clone());
     data::poll_cli(tx.clone());
+    let (jobs, jobs_rx) = mpsc::channel();
+    data::watch_preview(jobs_rx, tx.clone());
+    let mut asked: Option<PreviewJob> = None;
+    // where the session rows were last drawn, to tell which one the mouse is over
+    let mut rows_area = Rect::default();
     let mut list = ListState::default();
     let mut dirty = true;
+    let mut last_tick = 0;
     loop {
         while let Ok(msg) = rx.try_recv() {
             app.receive(msg);
-            for alert in app.alerts.drain(..) {
-                notify::send(&alert.title, &alert.body, alert.toast, alert.sound);
-            }
             dirty = true;
+        }
+        if std::mem::take(&mut app.ring) {
+            notify::chime();
+        }
+        let now = data::now_ms();
+        dirty |= app.expire(now);
+        // Pac-Man, flashing rows and toasts move on a timer, but only while they exist.
+        let tick = ui::tick(now);
+        if tick != last_tick {
+            last_tick = tick;
+            dirty |= app.animating();
         }
         if dirty {
             let rows = app.rows();
+            // the preview follows the cursor; the worker reads the file, not this thread
+            let wanted = rows
+                .get(app.index)
+                .and_then(|row| row.session.as_ref())
+                .map(|s| PreviewJob {
+                    key: s.key.clone(),
+                    transcript: s.transcript.clone(),
+                    session_id: s.session_id.clone(),
+                });
+            if wanted != asked {
+                let _ = jobs.send(wanted.clone());
+                asked = wanted;
+            }
             list.select((!rows.is_empty()).then_some(app.index));
-            terminal.draw(|frame| ui::draw(frame, &app, &rows, &mut list))?;
+            terminal.draw(|frame| rows_area = ui::draw(frame, &app, &rows, &mut list))?;
             dirty = false;
         }
         // Keys return at once; the timeout only bounds how late new data is shown.
         if !event::poll(Duration::from_millis(50))? {
             continue;
         }
+        let event = event::read()?;
+        if let Event::Mouse(mouse) = &event
+            && mouse.kind == MouseEventKind::Moved
+        {
+            // a mouse that moves sends many events; redraw only when one matters
+            let rows = app.rows();
+            if let Some(i) = ui::row_at(rows_area, list.offset(), mouse.column, mouse.row) {
+                dirty |= app.hover(&rows, i);
+            }
+            continue;
+        }
         dirty = true;
-        let effect = match event::read()? {
+        let effect = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
             Event::Paste(text) => {
                 app.paste(&text);
                 Effect::None
             }
+            // with the mouse reported, the terminal no longer turns the wheel into arrows
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => app.key(KeyEvent::from(KeyCode::Up)),
+                MouseEventKind::ScrollDown => app.key(KeyEvent::from(KeyCode::Down)),
+                _ => Effect::None,
+            },
             _ => Effect::None,
         };
         match effect {
             Effect::None => {}
             Effect::Quit => return Ok(()),
             Effect::Attach(id) => app.message = attach(terminal, &id)?,
+            Effect::Remove { id, key, name } => {
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let result = data::remove(&id);
+                    let _ = tx.send(Msg::Removed { key, name, result });
+                });
+            }
             Effect::Start { dir, task } => {
                 let tx = tx.clone();
                 thread::spawn(move || {
@@ -102,9 +156,9 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
 /// alternate screen stay on, so the terminal behind the dashboard is never shown:
 /// `attach` reads the keys itself so it can catch ← (see its module docs).
 fn attach(terminal: &mut DefaultTerminal, id: &str) -> io::Result<String> {
-    execute!(stdout(), DisableBracketedPaste, Show)?;
+    execute!(stdout(), DisableBracketedPaste, DisableMouseCapture, Show)?;
     let result = attach::run(id);
-    execute!(stdout(), EnableBracketedPaste)?;
+    execute!(stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     terminal.clear()?;
     Ok(result.unwrap_or_else(|e| format!("attach failed: {e}")))
 }

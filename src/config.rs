@@ -17,6 +17,18 @@ pub struct Config {
     pub assign: BTreeMap<String, String>,
     #[serde(default)]
     pub hidden: Vec<String>,
+    /// Groups moved out of the main list into the archive. They keep their place in
+    /// `groups`, so restoring one puts it back where it was.
+    #[serde(default)]
+    pub archived: Vec<String>,
+    /// Session key to the name shown here; Claude's own name stays untouched.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, Vec<String>>,
+    /// Session key to a one-line description.
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
     /// Group names that are folded.
     #[serde(default)]
     pub collapsed: Vec<String>,

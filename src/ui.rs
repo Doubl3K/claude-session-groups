@@ -9,12 +9,12 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::app::{App, Input, Prompt, Row, UNGROUPED};
+use crate::app::{App, Input, Kind, Prompt, Row, TOASTS_SHOWN, UNGROUPED};
 use crate::config::short;
-use crate::data::{Session, label, now_ms};
+use crate::data::{Message, PREVIEW_MESSAGES, Role, Session, label, now_ms};
 
 const FG: Color = Color::Rgb(0xc0, 0xca, 0xf5);
 const MUTED: Color = Color::Rgb(0x73, 0x7a, 0xa2);
@@ -29,6 +29,26 @@ const GREEN: Color = Color::Rgb(0x9e, 0xce, 0x6a);
 const YELLOW: Color = Color::Rgb(0xe0, 0xaf, 0x68);
 const MAGENTA: Color = Color::Rgb(0xbb, 0x9a, 0xf7);
 const RED: Color = Color::Rgb(0xf7, 0x76, 0x8e);
+const WHITE: Color = Color::Rgb(0xf5, 0xf5, 0xf5);
+
+/// One animation step; what moves counts them (see `PAC_TICKS`, `FLASH_TICKS`).
+const TICK_MS: u64 = 90;
+const FLASH_TICKS: u64 = 5;
+/// Pac-Man moves one cell every this many ticks: 180 ms, a calm walk.
+const PAC_TICKS: u64 = 2;
+
+/// The animation step at `now` (unix milliseconds).
+pub fn tick(now: u64) -> u64 {
+    now / TICK_MS
+}
+
+/// The word Pac-Man eats; with the icon cell and the gap before it, nine cells.
+const WORD: &str = "working";
+const PAC_RIGHT: char = 'C';
+const PAC_LEFT: char = 'Ɔ';
+const PAC_SHUT: char = 'O';
+/// Columns the icon, gap and label take together: 1 + 1 + 11 + 1.
+const STATE_COLUMNS: usize = 14;
 
 /// Below this width the preview would squeeze the list, so it is left out.
 const PREVIEW_MIN_WIDTH: u16 = 100;
@@ -40,24 +60,33 @@ const AGE_COLUMN: usize = 6;
 
 const KEYS: &[(&str, &str)] = &[
     ("↑ ↓  j k", "Move"),
-    ("Enter  Space", "Open a session · fold a group"),
+    ("Enter  Space  →", "Open a session · fold a group"),
     ("n", "New group (just a name)"),
     ("m", "Move the session into a group"),
     ("J  K", "Move the group down · up"),
     ("x", "Delete the group (sessions stay)"),
+    ("a  A", "Archive · restore the group · show the archive"),
     ("Ctrl+H  ⌫", "Hide the session"),
     ("H", "Show all hidden sessions"),
+    ("r  t  e", "Rename · tag · describe the session"),
+    ("d", "Remove the session (asks first)"),
     ("c", "New session (asks for a directory)"),
-    ("N  S", "Toggle notifications · sound"),
+    ("N  S", "Toggle alerts (toast, flash) · sound"),
     ("?", "This list"),
     ("q", "Quit"),
     ("← Ctrl+Z", "In a session: back here"),
 ];
 
-pub fn draw(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState) {
+/// Draws everything and returns the rectangle the session rows occupy, which the
+/// mouse handling needs.
+pub fn draw(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState) -> Rect {
+    draw_at(frame, app, rows, list, now_ms())
+}
+
+fn draw_at(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState, now: u64) -> Rect {
     let area = frame.area();
     let [body, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    let now = now_ms();
+    let step = tick(now);
 
     let (list_area, preview) = if body.width >= PREVIEW_MIN_WIDTH {
         let [left, right] =
@@ -67,28 +96,40 @@ pub fn draw(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState) {
     } else {
         (body, None)
     };
-    draw_list(frame, app, rows, list, list_area, now);
+    let rows_area = draw_list(frame, app, rows, list, list_area, (now, step));
     if let Some(preview) = preview {
         draw_preview(frame, app, rows.get(app.index), preview, now);
     }
     draw_status(frame, app, rows.len(), status);
+    draw_toasts(frame, app, body, now);
     if app.help {
         draw_help(frame, area);
     }
     if let Some(input) = &app.input {
         draw_prompt(frame, input, area);
     }
+    rows_area
 }
 
-fn panel(title: String, color: Color, focused: bool) -> Block<'static> {
-    let border = if focused { BLUE } else { BORDER };
-    Block::bordered()
+/// The index of the row under a mouse position, given where the rows are drawn and
+/// how far the list has scrolled.
+pub fn row_at(rows_area: Rect, offset: usize, x: u16, y: u16) -> Option<usize> {
+    let inside =
+        x >= rows_area.x && x < rows_area.right() && y >= rows_area.y && y < rows_area.bottom();
+    inside.then(|| offset + usize::from(y - rows_area.y))
+}
+
+fn panel(title: String, color: Color, border: Color) -> Block<'static> {
+    let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(border))
-        .title(Line::from(Span::styled(
-            format!(" {title} "),
-            Style::new().fg(color).bold(),
-        )))
+        .border_style(Style::new().fg(border));
+    if title.is_empty() {
+        return block;
+    }
+    block.title(Line::from(Span::styled(
+        format!(" {title} "),
+        Style::new().fg(color).bold(),
+    )))
 }
 
 fn draw_list(
@@ -97,10 +138,16 @@ fn draw_list(
     rows: &[Row],
     list: &mut ListState,
     area: Rect,
-    now: u64,
-) {
+    time: (u64, u64),
+) -> Rect {
     let sessions = rows.iter().filter(|r| r.session.is_some()).count();
-    let block = panel("Sessions".into(), BLUE, true).title_top(
+    // the archive is told apart at a glance: another title and another colour
+    let (title, accent) = if app.archive {
+        ("Archive", YELLOW)
+    } else {
+        ("Sessions", BLUE)
+    };
+    let block = panel(title.into(), accent, accent).title_top(
         Line::from(Span::styled(
             format!(" {sessions} "),
             Style::new().fg(MUTED),
@@ -111,7 +158,13 @@ fn draw_list(
     frame.render_widget(block, area);
 
     if rows.is_empty() {
-        let text = if app.listed {
+        let text = if app.archive {
+            vec![
+                Line::from("The archive is empty").fg(MUTED),
+                Line::from(""),
+                Line::from("a  on a group moves it here    Shift+A  back").fg(FAINT),
+            ]
+        } else if app.listed {
             vec![
                 Line::from("No sessions yet").fg(MUTED),
                 Line::from(""),
@@ -124,19 +177,21 @@ fn draw_list(
             .flex(Flex::Center)
             .areas(inner);
         frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), middle);
-        return;
+        return inner;
     }
 
     let width = usize::from(inner.width);
-    let items = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| ListItem::new(line(app, row, rows.get(i + 1), i == app.index, width, now)));
-    frame.render_stateful_widget(
-        List::new(items).highlight_style(Style::new().bg(SELECTION)),
-        inner,
-        list,
-    );
+    let items = rows.iter().enumerate().map(|(i, row)| {
+        let at = At {
+            selected: i == app.index,
+            width,
+            time,
+        };
+        ListItem::new(line(app, row, rows.get(i + 1), at))
+    });
+    // The cursor row is coloured by `line`, not by the list: the list would paint over
+    // the flash of a row that is both selected and waiting.
+    frame.render_stateful_widget(List::new(items), inner, list);
     if rows.len() > usize::from(inner.height) {
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -147,6 +202,7 @@ fn draw_list(
         let mut state = ScrollbarState::new(rows.len()).position(app.index);
         frame.render_stateful_widget(bar, area.inner(Margin::new(0, 1)), &mut state);
     }
+    inner
 }
 
 /// Icon and colour for a session state.
@@ -161,16 +217,82 @@ fn state_look(state: &str) -> (&'static str, Color) {
     }
 }
 
-fn line(
-    app: &App,
-    row: &Row,
-    next: Option<&Row>,
+/// Where a row is drawn and when.
+#[derive(Clone, Copy)]
+struct At {
     selected: bool,
     width: usize,
-    now: u64,
-) -> Line<'static> {
+    /// Unix milliseconds and the animation step they fall in.
+    time: (u64, u64),
+}
+
+/// The word and Pac-Man walking along the icon, the gap and the word. He walks right
+/// and eats the letters ahead of him, then walks back left and the word grows again
+/// behind him. Returns the blank cells before him, his shape, and the cells after him.
+fn pacman(step: u64) -> (usize, char, String) {
+    let cells: Vec<char> = [' ', ' '].into_iter().chain(WORD.chars()).collect();
+    let reach = cells.len() - 1;
+    let s = (step % (2 * reach as u64)) as usize;
+    let (pos, facing_right) = if s < reach {
+        (s, true)
+    } else {
+        (2 * reach - s, false)
+    };
+    let shape = match (step.is_multiple_of(2), facing_right) {
+        (false, _) => PAC_SHUT,
+        (true, true) => PAC_RIGHT,
+        (true, false) => PAC_LEFT,
+    };
+    (pos, shape, cells[pos + 1..].iter().collect())
+}
+
+/// The icon, the gap and the state label, 14 columns.
+fn state_spans(s: &Session, step: u64) -> Vec<Span<'static>> {
+    if s.state == "working" {
+        let (before, shape, after) = pacman(step / PAC_TICKS);
+        let used = before + 1 + after.chars().count();
+        return vec![
+            Span::raw(" ".repeat(before)),
+            Span::styled(shape.to_string(), Style::new().fg(YELLOW).bold()),
+            Span::styled(after, Style::new().fg(YELLOW)),
+            Span::raw(" ".repeat(STATE_COLUMNS - used)),
+        ];
+    }
+    let (icon, color) = state_look(&s.state);
+    let label_style = match s.state.as_str() {
+        "blocked" => Style::new().fg(MAGENTA).bold(),
+        "failed" => Style::new().fg(RED),
+        "done" => Style::new().fg(MUTED),
+        _ => Style::new().fg(FAINT),
+    };
+    vec![
+        Span::styled(icon, Style::new().fg(color)),
+        Span::raw(" "),
+        Span::styled(format!("{:<11} ", label(&s.state)), label_style),
+    ]
+}
+
+/// A row that waits for the user blinks in its colour: white when a session needs
+/// input, green when it is done, red when it failed.
+fn flash(kind: Kind, step: u64) -> Option<Color> {
+    if !(step / FLASH_TICKS).is_multiple_of(2) {
+        return None;
+    }
+    Some(match kind {
+        Kind::Input => WHITE,
+        Kind::Done => GREEN,
+        Kind::Failed => RED,
+    })
+}
+
+fn line(app: &App, row: &Row, next: Option<&Row>, at: At) -> Line<'static> {
+    let At {
+        selected,
+        width,
+        time: (now, step),
+    } = at;
     let Some(s) = &row.session else {
-        return header(app, row, selected);
+        return header(app, row, selected, width);
     };
     let warm = s.warm(now);
     // a bar marks the cursor; a green tick in the gutter marks a warm session
@@ -183,14 +305,6 @@ fn line(
     };
     let last = next.is_none_or(|r| r.session.is_none());
     let guide = Span::styled(if last { " ╰─ " } else { " ├─ " }, Style::new().fg(FAINT));
-    let (icon, color) = state_look(&s.state);
-    let label_style = match s.state.as_str() {
-        "working" => Style::new().fg(YELLOW),
-        "blocked" => Style::new().fg(MAGENTA).bold(),
-        "failed" => Style::new().fg(RED),
-        "done" => Style::new().fg(MUTED),
-        _ => Style::new().fg(FAINT),
-    };
     let name_style = if warm {
         Style::new().fg(FG).bold()
     } else {
@@ -200,23 +314,45 @@ fn line(
     let room = width.saturating_sub(PREFIX + AGE_COLUMN);
     let name = fit(&s.name, room.saturating_sub(tag.len()));
     let used = Line::from(format!("{name}{tag}")).width();
-    Line::from(vec![
-        gutter,
-        guide,
-        Span::styled(icon, Style::new().fg(color)),
-        Span::raw(" "),
-        Span::styled(format!("{:<11} ", label(&s.state)), label_style),
+    // tags take whatever the name leaves over, when that is enough to read
+    let chips: Vec<String> = app.config.tags.get(&s.key).map_or_else(Vec::new, |tags| {
+        tags.iter().map(|t| format!("#{t}")).collect()
+    });
+    let left = room.saturating_sub(used);
+    let chips = if chips.is_empty() || left < 5 {
+        String::new()
+    } else {
+        fit(&format!("  {}", chips.join(" ")), left)
+    };
+    let padding = left.saturating_sub(Line::from(chips.as_str()).width());
+    let mut spans = vec![gutter, guide];
+    spans.extend(state_spans(s, step));
+    spans.extend([
         Span::styled(name, name_style),
         Span::styled(tag, Style::new().fg(FAINT)),
-        Span::raw(" ".repeat(room.saturating_sub(used))),
+        Span::styled(chips, Style::new().fg(CYAN)),
+        Span::raw(" ".repeat(padding)),
         Span::styled(
             format!(" {:>4} ", age(now, s.active)),
             Style::new().fg(FAINT),
         ),
-    ])
+    ]);
+    if selected {
+        for span in &mut spans {
+            span.style = span.style.bg(SELECTION);
+        }
+    }
+    if let Some(kind) = app.attention.get(&s.key).map(|a| a.kind)
+        && let Some(bg) = flash(kind, step)
+    {
+        for span in &mut spans {
+            span.style = span.style.fg(DARK).bg(bg).bold();
+        }
+    }
+    Line::from(spans)
 }
 
-fn header(app: &App, row: &Row, selected: bool) -> Line<'static> {
+fn header(app: &App, row: &Row, selected: bool, width: usize) -> Line<'static> {
     let folded = app.config.collapsed.contains(&row.group);
     let color = if row.group == UNGROUPED { MUTED } else { BLUE };
     let total: usize = row.states.iter().map(|(_, n)| n).sum();
@@ -237,6 +373,14 @@ fn header(app: &App, row: &Row, selected: bool) -> Line<'static> {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(icon, Style::new().fg(color)));
         spans.push(Span::styled(format!(" {n}"), Style::new().fg(MUTED)));
+    }
+    if selected {
+        // the colour has to reach the right edge, so it is painted as spaces
+        let used = Line::from(spans.clone()).width();
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        for span in &mut spans {
+            span.style = span.style.bg(SELECTION);
+        }
     }
     Line::from(spans)
 }
@@ -281,11 +425,58 @@ fn draw_preview(frame: &mut Frame, app: &App, row: Option<&Row>, area: Rect, now
         None => String::new(),
     };
     let title = fit(&title, usize::from(area.width).saturating_sub(6));
-    let text = row.map_or_else(Text::default, |row| preview_text(app, row, now));
-    let pane = Paragraph::new(text)
-        .wrap(Wrap { trim: true })
-        .block(panel(title, MUTED, false));
-    frame.render_widget(pane, area);
+    let block = panel(title, MUTED, BORDER);
+    let inner = block.inner(area);
+    let size = (usize::from(inner.width), usize::from(inner.height));
+    // the text is wrapped here, to know how many messages fit
+    let text = row.map_or_else(Text::default, |row| preview_text(app, row, now, size));
+    frame.render_widget(Paragraph::new(text).block(block), area);
+}
+
+/// `text` as lines of at most `width` columns, broken at spaces where it can be; a
+/// word wider than a line is cut. Blank lines in the text stay.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let joined = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if Line::from(joined.as_str()).width() <= width {
+                line = joined;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            let mut rest = word;
+            while Line::from(rest).width() > width {
+                let head = head_of(rest, width);
+                lines.push(head.to_string());
+                rest = &rest[head.len()..];
+            }
+            line = rest.to_string();
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// The longest start of `text` that is at most `width` columns wide, at least one char.
+fn head_of(text: &str, width: usize) -> &str {
+    let mut end = 0;
+    for (at, c) in text.char_indices() {
+        let next = at + c.len_utf8();
+        if end > 0 && Line::from(&text[..next]).width() > width {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
 }
 
 fn field(name: &str, value: Vec<Span<'static>>) -> Line<'static> {
@@ -298,7 +489,7 @@ fn plain(text: String) -> Span<'static> {
     Span::styled(text, Style::new().fg(FG))
 }
 
-fn preview_text(app: &App, row: &Row, now: u64) -> Text<'static> {
+fn preview_text(app: &App, row: &Row, now: u64, size: (usize, usize)) -> Text<'static> {
     let Some(s) = &row.session else {
         let mut lines = vec![Line::from("")];
         for (state, n) in &row.states {
@@ -322,10 +513,65 @@ fn preview_text(app: &App, row: &Row, now: u64) -> Text<'static> {
         }
         return Text::from(lines);
     };
-    Text::from(session_lines(app, row, s, now))
+    Text::from(session_lines(app, row, s, now, size))
 }
 
-fn session_lines(app: &App, row: &Row, s: &Session, now: u64) -> Vec<Line<'static>> {
+/// Lines a message may take in the preview before it ends in "…".
+const MESSAGE_LINES: usize = 4;
+
+/// The latest messages that fit in `room` lines, oldest first, newest always included.
+fn message_lines(messages: &[Message], width: usize, room: usize) -> Vec<Line<'static>> {
+    let mut blocks: Vec<Vec<Line<'static>>> = Vec::new();
+    let mut used = 0;
+    for message in messages.iter().rev() {
+        let (name, color) = match message.role {
+            Role::User => ("you", BLUE),
+            Role::Claude => ("claude", MAGENTA),
+        };
+        let mut body = wrap(&message.text, width.saturating_sub(2));
+        if body.len() > MESSAGE_LINES {
+            body.truncate(MESSAGE_LINES);
+            if let Some(last) = body.last_mut() {
+                *last = fit(&format!("{last} …"), width.saturating_sub(2));
+            }
+        }
+        let mut block = vec![Line::from(Span::styled(
+            format!(" {name}"),
+            Style::new().fg(color).bold(),
+        ))];
+        block.extend(
+            body.into_iter()
+                .map(|l| Line::from(format!("  {l}")).fg(FG)),
+        );
+        // a gap between messages, except above the oldest one that is shown
+        let needed = block.len() + usize::from(!blocks.is_empty());
+        if used + needed > room {
+            if blocks.is_empty() {
+                block.truncate(room); // the newest message is shown even when it is long
+                blocks.push(block);
+            }
+            break;
+        }
+        used += needed;
+        blocks.push(block);
+    }
+    let mut lines = Vec::new();
+    for (i, block) in blocks.into_iter().rev().enumerate() {
+        if i > 0 {
+            lines.push(Line::from(""));
+        }
+        lines.extend(block);
+    }
+    lines
+}
+
+fn session_lines(
+    app: &App,
+    row: &Row,
+    s: &Session,
+    now: u64,
+    (width, height): (usize, usize),
+) -> Vec<Line<'static>> {
     let (icon, color) = state_look(&s.state);
     let warmth = match (s.warm(now), s.active) {
         (true, _) => Span::styled(" · warm, context cached", Style::new().fg(GREEN)),
@@ -355,19 +601,52 @@ fn session_lines(app: &App, row: &Row, s: &Session, now: u64) -> Vec<Line<'stati
             vec![plain(s.id.clone().unwrap_or_else(|| "interactive".into()))],
         ),
     ];
+    if let Some(tags) = app.config.tags.get(&s.key) {
+        let chips = tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>();
+        lines.push(field(
+            "tags",
+            vec![Span::styled(chips.join(" "), Style::new().fg(CYAN))],
+        ));
+    }
+    if let Some(note) = app.config.notes.get(&s.key) {
+        // the label takes 7 columns; further lines of the note line up under the text
+        for (i, part) in wrap(note, width.saturating_sub(8)).into_iter().enumerate() {
+            let label = if i == 0 { "note" } else { "" };
+            lines.push(field(
+                label,
+                vec![Span::styled(part, Style::new().fg(YELLOW))],
+            ));
+        }
+    }
     if app.config.hidden.contains(&s.key) {
         lines.push(field(
             "",
             vec![Span::styled("hidden", Style::new().fg(YELLOW))],
         ));
     }
-    if !s.detail.is_empty() {
-        lines.push(Line::from(""));
-        let detail: String = s.detail.chars().take(PREVIEW_CHARS).collect();
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(detail, Style::new().fg(MUTED)),
-        ]));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!(" ── last {PREVIEW_MESSAGES} messages ──")).fg(FAINT));
+    let room = height.saturating_sub(lines.len());
+    let messages = match &app.preview {
+        Some((key, messages)) if *key == s.key => Some(messages),
+        _ => None,
+    };
+    match messages {
+        None => lines.push(Line::from(" loading…").fg(FAINT).italic()),
+        Some(messages) if messages.is_empty() => {
+            // nothing readable in the conversation: show what the job says about itself
+            let detail: String = s.detail.chars().take(PREVIEW_CHARS).collect();
+            let text = if detail.is_empty() {
+                "no messages yet".into()
+            } else {
+                detail
+            };
+            for part in wrap(&text, width.saturating_sub(2)).into_iter().take(room) {
+                lines.push(Line::from(format!(" {part}")).fg(MUTED));
+            }
+        }
+        Some(messages) => lines.extend(message_lines(messages, width, room)),
     }
     lines
 }
@@ -377,6 +656,8 @@ fn draw_status(frame: &mut Frame, app: &App, total: usize, area: Rect) {
         (" HELP ", MAGENTA)
     } else if app.input.is_some() {
         (" INPUT ", GREEN)
+    } else if app.archive {
+        (" ARCHIVE ", YELLOW)
     } else {
         (" NORMAL ", BLUE)
     };
@@ -401,6 +682,12 @@ fn draw_status(frame: &mut Frame, app: &App, total: usize, area: Rect) {
         left.push(Span::styled(
             format!("  {} hidden", app.config.hidden.len()),
             Style::new().fg(YELLOW),
+        ));
+    }
+    if !app.archive && !app.config.archived.is_empty() {
+        left.push(Span::styled(
+            format!("  {} archived", app.config.archived.len()),
+            Style::new().fg(MUTED),
         ));
     }
     let (text, color) = if app.error.is_empty() {
@@ -450,6 +737,33 @@ fn popup_block(title: String, color: Color) -> Block<'static> {
         )))
 }
 
+/// Newest first, stacked down from the top-right corner of `area`.
+fn draw_toasts(frame: &mut Frame, app: &App, area: Rect, now: u64) {
+    let width = 40.min(area.width.saturating_sub(2));
+    if width < 14 {
+        return;
+    }
+    let live = app.toasts.iter().filter(|t| t.until > now);
+    for (i, toast) in live.rev().take(TOASTS_SHOWN).enumerate() {
+        let y = area.y + 1 + 4 * i as u16;
+        if y + 3 > area.bottom() {
+            break;
+        }
+        let rect = Rect::new(area.right() - width - 1, y, width, 3);
+        let (title, color) = match toast.kind {
+            Kind::Done => ("✓ Done", GREEN),
+            Kind::Input => ("◆ Needs input", WHITE),
+            Kind::Failed => ("✗ Failed", RED),
+        };
+        let block = popup_block(title.into(), color);
+        let inner = block.inner(rect);
+        let name = fit(&toast.name, usize::from(inner.width).saturating_sub(2));
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        frame.render_widget(Line::from(format!(" {name}")).fg(FG), inner);
+    }
+}
+
 fn draw_help(frame: &mut Frame, area: Rect) {
     let rect = centered(area, 58, KEYS.len() as u16 + 2);
     let lines: Vec<Line> = KEYS
@@ -468,10 +782,35 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
+/// The question before a session is removed.
+fn draw_confirm(frame: &mut Frame, name: &str, area: Rect) {
+    let rect = centered(area, 64, 4);
+    let block = popup_block("Remove session".into(), RED).title_bottom(
+        Line::from(Span::styled(
+            " y confirm · any other key cancels ",
+            Style::new().fg(FAINT),
+        ))
+        .right_aligned(),
+    );
+    let inner = block.inner(rect);
+    let name = fit(name, usize::from(inner.width).saturating_sub(4));
+    let lines = vec![
+        Line::from(format!(" Remove “{name}”?")).fg(FG),
+        Line::from(" Its conversation is kept; a worktree goes only if safe.").fg(MUTED),
+    ];
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_prompt(frame: &mut Frame, input: &Input, area: Rect) {
     let (title, completes) = match &input.prompt {
+        Prompt::Remove { name, .. } => return draw_confirm(frame, name, area),
         Prompt::NewGroup => ("New group".to_string(), false),
         Prompt::Move { .. } => ("Move to group".to_string(), true),
+        Prompt::Rename { .. } => ("Rename session".to_string(), false),
+        Prompt::Tags { .. } => ("Tags (comma separated)".to_string(), false),
+        Prompt::Describe { .. } => ("Description".to_string(), false),
         Prompt::StartDir => ("Directory for the new session".to_string(), true),
         Prompt::Task { dir } => (format!("Task in {}", short(dir)), false),
     };
@@ -548,7 +887,9 @@ mod tests {
         let mut list = ListState::default();
         list.select((!rows.is_empty()).then_some(app.index));
         terminal
-            .draw(|frame| draw(frame, app, &rows, &mut list))
+            .draw(|frame| {
+                draw(frame, app, &rows, &mut list);
+            })
             .unwrap();
         terminal.backend().to_string()
     }
@@ -600,5 +941,355 @@ mod tests {
         }
         app.help = true;
         assert!(render(&mut app, 140, 24).contains("any key closes"));
+    }
+
+    fn strip(step: u64) -> String {
+        let (before, shape, after) = pacman(step);
+        format!("{}{shape}{after}", " ".repeat(before))
+    }
+
+    #[test]
+    fn pacman_eats_the_word_walking_right_and_gives_it_back_walking_left() {
+        assert_eq!(strip(0), "C working");
+        assert_eq!(strip(1), " Oworking");
+        assert_eq!(strip(2), "  Corking");
+        assert_eq!(strip(5), "     Oing", "on the k, with ing still ahead");
+        assert_eq!(strip(8), "        Ɔ", "everything eaten, turned around");
+        assert_eq!(
+            strip(9),
+            "       Og",
+            "turned around, the word returns behind him"
+        );
+        assert_eq!(strip(10), "      Ɔng");
+        assert_eq!(strip(15), " Oworking");
+        assert_eq!(strip(16), strip(0), "and round again");
+    }
+
+    #[test]
+    fn pacman_takes_a_cell_every_other_tick() {
+        let s = Session {
+            state: "working".into(),
+            ..Default::default()
+        };
+        let text = |step| Line::from(state_spans(&s, step)).to_string();
+        assert_eq!(text(0), text(1), "still on the same cell");
+        assert_ne!(text(1), text(2), "then he moves on");
+        assert_eq!(text(2), text(3));
+        assert_eq!(TICK_MS * PAC_TICKS, 180, "a cell every 180 ms");
+    }
+
+    #[test]
+    fn finds_the_row_under_the_mouse() {
+        let area = Rect::new(2, 1, 40, 5);
+        assert_eq!(row_at(area, 0, 2, 1), Some(0));
+        assert_eq!(row_at(area, 0, 41, 5), Some(4));
+        assert_eq!(row_at(area, 3, 10, 3), Some(5), "the list is scrolled");
+        assert_eq!(row_at(area, 0, 1, 2), None, "left of the rows");
+        assert_eq!(row_at(area, 0, 42, 2), None, "right of the rows");
+        assert_eq!(row_at(area, 0, 10, 0), None, "above");
+        assert_eq!(row_at(area, 0, 10, 6), None, "below");
+    }
+
+    #[test]
+    fn a_working_row_never_changes_width_while_pacman_moves() {
+        let mut s = Session {
+            state: "working".into(),
+            ..Default::default()
+        };
+        let width = |s: &Session, step| {
+            let spans = state_spans(s, step);
+            Line::from(spans).width()
+        };
+        for step in 0..40 {
+            assert_eq!(width(&s, step), STATE_COLUMNS, "step {step}");
+        }
+        s.state = "blocked".into();
+        assert_eq!(width(&s, 0), STATE_COLUMNS);
+    }
+
+    #[test]
+    fn rows_that_wait_flash_in_their_colour_and_then_go_back() {
+        assert_eq!(flash(Kind::Input, 0), Some(WHITE));
+        assert_eq!(flash(Kind::Done, 4), Some(GREEN));
+        assert_eq!(flash(Kind::Done, 5), None);
+        assert_eq!(flash(Kind::Failed, 10), Some(RED));
+
+        let mut app = sample();
+        let waiting = |kind| crate::app::Attention {
+            kind,
+            until: u64::MAX,
+        };
+        app.attention.insert("id2".into(), waiting(Kind::Done));
+        app.attention.insert("id1".into(), waiting(Kind::Input));
+        let rows = app.rows();
+        let at = |step| At {
+            selected: false,
+            width: 100,
+            time: (now_ms(), step),
+        };
+        let backgrounds = |key: &str, step| {
+            let row = rows
+                .iter()
+                .find(|r| r.session.as_ref().is_some_and(|s| s.key == key));
+            let line = line(&app, row.unwrap(), None, at(step));
+            line.spans.iter().map(|s| s.style.bg).collect::<Vec<_>>()
+        };
+        assert!(backgrounds("id2", 0).iter().all(|bg| *bg == Some(GREEN)));
+        assert!(backgrounds("id1", 0).iter().all(|bg| *bg == Some(WHITE)));
+        assert!(
+            backgrounds("id2", 5).iter().all(|bg| bg.is_none()),
+            "off phase"
+        );
+        assert!(
+            backgrounds("id0", 0).iter().all(|bg| bg.is_none()),
+            "no flag, no flash"
+        );
+    }
+
+    #[test]
+    fn wraps_text_at_spaces_and_cuts_words_that_are_too_long() {
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"], "blank lines stay");
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert!(wrap("", 5).is_empty(), "no text, no lines");
+        assert_eq!(
+            wrap("日本語です", 4),
+            ["日本", "語で", "す"],
+            "wide characters"
+        );
+        assert_eq!(wrap("x", 0), ["x"], "never loops on a zero width");
+    }
+
+    fn said(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn shows_as_many_of_the_latest_messages_as_fit() {
+        let messages = [
+            said(Role::User, "first"),
+            said(Role::Claude, "second"),
+            said(Role::User, "third"),
+        ];
+        let shown = |room| -> Vec<String> {
+            message_lines(&messages, 20, room)
+                .iter()
+                .map(|l| l.to_string())
+                .collect()
+        };
+        // each message is a name line and its text, with a blank line between them
+        assert_eq!(
+            shown(20),
+            [
+                " you", "  first", "", " claude", "  second", "", " you", "  third"
+            ]
+        );
+        // too little room drops the oldest first, never the newest
+        assert_eq!(shown(5), [" claude", "  second", "", " you", "  third"]);
+        assert_eq!(shown(1), [" you"], "the newest is cut, not left out");
+        assert!(shown(0).is_empty());
+    }
+
+    #[test]
+    fn a_long_message_ends_in_an_ellipsis() {
+        let long = said(Role::Claude, &"word ".repeat(100));
+        let lines = message_lines(&[long], 20, 50);
+        assert_eq!(lines.len(), 1 + MESSAGE_LINES);
+        assert!(lines.last().unwrap().to_string().ends_with('…'));
+    }
+
+    #[test]
+    fn the_preview_shows_tags_description_and_the_last_messages() {
+        let mut app = sample();
+        app.config
+            .tags
+            .insert("id0".into(), vec!["bug".into(), "urgent".into()]);
+        app.config
+            .notes
+            .insert("id0".into(), "fix the follow alert".into());
+        app.preview = Some((
+            "id0".into(),
+            vec![
+                said(Role::User, "please fix the alert"),
+                said(Role::Claude, "I changed the sound and it works now"),
+            ],
+        ));
+        app.key(KeyEvent::from(KeyCode::Down)); // id0
+        let screen = render(&mut app, 140, 24);
+        for expected in [
+            "#bug #urgent",
+            "fix the follow alert",
+            "last 5 messages",
+            "you",
+            "please fix the alert",
+            "claude",
+            "I changed the sound and it works now",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+        // another session's messages are never shown under this one
+        app.key(KeyEvent::from(KeyCode::Down));
+        let screen = render(&mut app, 140, 24);
+        assert!(screen.contains("loading") && !screen.contains("please fix the alert"));
+        // nothing readable falls back to the job's own summary
+        app.preview = Some(("id1".into(), Vec::new()));
+        assert!(render(&mut app, 140, 24).contains("what it was asked to do"));
+    }
+
+    #[test]
+    fn rows_show_tags_when_the_name_leaves_room() {
+        let mut app = sample();
+        app.config.tags.insert("id0".into(), vec!["bug".into()]);
+        app.config.names.insert("id0".into(), "short".into());
+        let screen = render(&mut app, 80, 12);
+        assert!(screen.contains("short  #bug"), "{screen}");
+    }
+
+    #[test]
+    fn every_popup_draws_at_every_size() {
+        for (w, h) in [(1, 1), (20, 5), (60, 12), (140, 40)] {
+            for prompt in [
+                Prompt::Rename { key: "id0".into() },
+                Prompt::Tags { key: "id0".into() },
+                Prompt::Describe { key: "id0".into() },
+                Prompt::Remove {
+                    key: "id0".into(),
+                    id: "id0".into(),
+                    name: "a long session name ".repeat(8),
+                },
+            ] {
+                let mut app = sample();
+                app.input = Some(Input {
+                    prompt,
+                    text: "some text ".repeat(12),
+                });
+                render(&mut app, w, h);
+            }
+        }
+        let mut app = sample();
+        app.input = Some(Input {
+            prompt: Prompt::Remove {
+                key: "id0".into(),
+                id: "id0".into(),
+                name: "worker".into(),
+            },
+            text: String::new(),
+        });
+        let screen = render(&mut app, 100, 20);
+        assert!(screen.contains("Remove “worker”?") && screen.contains("y confirm"));
+    }
+
+    /// The background colour of the cell at (x, y) after drawing at time `now`.
+    fn background_at(app: &mut App, now: u64, x: u16, y: u16) -> Color {
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        let rows = app.rows();
+        let mut list = ListState::default();
+        list.select(Some(app.index));
+        terminal
+            .draw(|frame| {
+                draw_at(frame, app, &rows, &mut list, now);
+            })
+            .unwrap();
+        terminal.backend().buffer()[(x, y)].bg
+    }
+
+    #[test]
+    fn a_done_row_flashes_green_even_under_the_cursor() {
+        use crate::app::Attention;
+        // a time at which the flash is on
+        let on = 1_000_000 * TICK_MS * FLASH_TICKS * 2;
+        assert_eq!(flash(Kind::Done, tick(on)), Some(GREEN));
+        let mut app = sample();
+        press_down(&mut app, 2); // id1: the cursor is on the row that will flash
+        app.attention.insert(
+            "id1".into(),
+            Attention {
+                kind: Kind::Done,
+                until: u64::MAX,
+            },
+        );
+        // row 1 is the header, row 2 is id0, row 3 is id1; the list starts at y = 1
+        let y = 1 + u16::try_from(app.index).unwrap();
+        assert_eq!(
+            background_at(&mut app, on, 30, y),
+            GREEN,
+            "the selected row"
+        );
+        // and the same row, flash off, is the selection colour
+        let off = on + TICK_MS * FLASH_TICKS;
+        assert_eq!(background_at(&mut app, off, 30, y), SELECTION);
+    }
+
+    fn press_down(app: &mut App, times: usize) {
+        for _ in 0..times {
+            app.key(KeyEvent::from(KeyCode::Down));
+        }
+    }
+
+    #[test]
+    fn the_archive_looks_different_from_the_main_list() {
+        let mut app = sample();
+        app.config.groups = vec!["Old stuff".into()];
+        app.config.assign.insert("id0".into(), "Old stuff".into());
+        app.config.archived = vec!["Old stuff".into()];
+
+        let main = render(&mut app, 140, 24);
+        assert!(main.contains("Sessions") && main.contains("NORMAL"));
+        assert!(
+            main.contains("1 archived"),
+            "the main list says something is archived"
+        );
+        assert!(!main.contains("Old stuff"), "and does not show it");
+
+        app.archive = true;
+        let archive = render(&mut app, 140, 24);
+        for expected in ["Archive", "ARCHIVE", "Old stuff"] {
+            assert!(
+                archive.contains(expected),
+                "missing {expected:?} in\n{archive}"
+            );
+        }
+        assert!(!archive.contains("NORMAL") && !archive.contains("archived"));
+        assert!(
+            !archive.contains("session number 1"),
+            "only the archived group"
+        );
+
+        app.config.archived.clear();
+        let empty = render(&mut app, 100, 14);
+        assert!(empty.contains("The archive is empty"), "{empty}");
+
+        // the archive and its empty message draw at any size
+        for (w, h) in [(1, 1), (20, 4), (60, 10)] {
+            render(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn toasts_show_the_name_and_how_it_ended() {
+        use crate::app::Toast;
+        let mut app = sample();
+        for (kind, name) in [(Kind::Done, "alpha"), (Kind::Input, "beta")] {
+            app.toasts.push(Toast {
+                kind,
+                name: name.into(),
+                until: u64::MAX,
+            });
+        }
+        let screen = render(&mut app, 140, 24);
+        for expected in ["Done", "alpha", "Needs input", "beta"] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+        // too narrow for a toast: skipped instead of panicking
+        render(&mut app, 12, 10);
     }
 }

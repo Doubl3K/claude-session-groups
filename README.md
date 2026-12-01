@@ -23,13 +23,20 @@ only match sessions that exist on both.
 |---|---|
 | ↑ ↓ / j k | Move |
 | Enter / Space | Fold or unfold a group, or open a session |
+| → | Open a session, or unfold a group (it never folds one) |
 | n | New empty group (just a name, no directory) |
 | m | Move the session into a group (new names create the group, Tab completes, `Ungrouped` clears it) |
 | J / K | Move the selected group header down / up |
 | x | Delete the selected group; its sessions go back to Ungrouped |
+| a | Archive the selected group (in the archive: restore it) |
+| A (Shift+A) | Show the archive, or go back to the main list (Esc also goes back) |
 | Ctrl+H (or Backspace) | Hide the session |
 | H | Show all hidden sessions again |
-| N / S | Toggle desktop notifications / sound |
+| r | Rename the session (shown only here; Claude keeps its own name; empty text undoes it) |
+| t | Set tags, e.g. `bug, twitch` (empty text clears them) |
+| e | Write a one-line description (empty text clears it) |
+| d | Remove the session: asks first, then runs `claude rm` (its conversation is kept) |
+| N / S | Toggle the alerts (toast and blinking row) / the sound |
 | c | Start a background session in a directory you pick (Tab completes the path) |
 | ? | Show this key list inside the app |
 | q / Ctrl+C | Quit |
@@ -41,15 +48,49 @@ the cursor. Opening a stopped session starts it again.
 A green tick in the left gutter means the session is warm: working, or used within the
 last five minutes, so Claude's prompt cache still holds its context. States are the
 ones of `claude agents`: working ●, needs input ◆, done ✓, failed ✗. On a wide
-terminal (100+ columns) the right side previews the selected session.
+terminal (100+ columns) the right side previews the selected session: its state,
+group, directory, tags and description, and the last five messages of the
+conversation (yours and Claude's, without tool calls), as many as fit. Tags also
+show in the list when the name leaves room.
+
+The archive is for groups you are not working on right now. `a` on a group (or on any
+session in it) moves the whole group out of the main list; `A` switches to the archive,
+which looks different (yellow, "Archive", an ARCHIVE pill) and lists only archived
+groups. There, `a` brings a group back to where it was. Archived sessions keep their
+tags and notes but stay quiet: no toast, blinking or sound. Ungrouped cannot be
+archived, and new groups and sessions cannot be started from inside the archive.
+
+Removing runs `claude rm`, which takes the session off the list and deletes its
+worktree only when that is safe; it refuses when unpushed work is left, and the
+dashboard shows why. It never forces. The conversation stays, and `claude --resume`
+still lists it.
 
 The look follows LazyVim: rounded panels, the Tokyo Night colours, a statusline with a
 mode pill, and popups for prompts and `?`. It uses 24-bit colour and plain Unicode
 symbols, so no Nerd Font is needed.
 
-When a visible session stops working (done, needs input or failed) you get a toast
-and a sound. Both are off-switchable and are skipped for hidden sessions. They go
-through `powershell.exe`, so they work on WSL only.
+A working session shows Pac-Man where its icon would be: he walks right and eats the
+word "working", then walks back left while the word grows again behind him, one cell
+every 180 ms.
+
+The mouse is reported to the dashboard so that hovering can stop a blinking row; the
+wheel moves the selection. To select text with the mouse, hold Shift. While a session
+is open the mouse belongs to Claude as usual.
+
+When a visible session stops working the dashboard alerts you, inside its own window:
+
+- a toast in the top-right corner with the session name and how it ended, gone after
+  five seconds;
+- the row blinks for five seconds, or until you hover it with the mouse, move the
+  cursor onto it or open it: white when it needs input, green when it is done, red
+  when it failed. It shows on the row under the cursor too;
+- a sound, one of Windows' built-in system sounds (Exclamation), so every Windows
+  machine has it. It plays through `powershell.exe`, so it works on WSL only.
+
+No Windows notification is used, so nothing shows up next to Outlook's. `N` switches
+the toast and blinking off, `S` the sound; hidden sessions never alert. The alerts
+appear while the dashboard is on screen. A session that finishes while you are inside
+another one alerts when you return.
 
 ## Config
 
@@ -60,13 +101,18 @@ through `powershell.exe`, so they work on WSL only.
   "groups": ["Stream", "Errands"],
   "assign": { "96444a10": "Stream" },
   "hidden": [],
+  "archived": ["Old stream stuff"],
+  "names": { "96444a10": "Chest LED screen" },
+  "tags": { "96444a10": ["twitch", "urgent"] },
+  "notes": { "96444a10": "Check the follow alert on stream" },
   "collapsed": [],
   "notify": true,
   "sound": true
 }
 ```
 
-`groups` is the display order. Sessions not in `assign` are listed as Ungrouped.
+`groups` is the display order, archived groups included, so a restored group returns
+to its old place. Sessions not in `assign` are listed as Ungrouped.
 
 ## How it works
 
@@ -74,7 +120,7 @@ through `powershell.exe`, so they work on WSL only.
 |---|---|
 | `data` | Reads sessions in background threads |
 | `attach` | Hosts `claude attach` in a pseudo-terminal so ← can be caught |
-| `notify` | Toast and sound through PowerShell |
+| `notify` | The alert sound through PowerShell |
 | `app` | State and key handling, without terminal or processes |
 | `ui` | Drawing |
 | `main` | Event loop and terminal hand-off |
