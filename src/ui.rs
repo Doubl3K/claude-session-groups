@@ -72,6 +72,10 @@ const KEYS: &[(&str, &str)] = &[
     ("d", "Remove the session (asks first)"),
     ("c", "New session (asks for a directory)"),
     ("N  S", "Toggle alerts (toast, flash) · sound"),
+    (
+        "U",
+        "Toggle auto-update (installs new versions; restart to use)",
+    ),
     ("?", "This list"),
     ("q", "Quit"),
     ("← Ctrl+Z", "In a session: back here"),
@@ -677,7 +681,15 @@ fn draw_status(frame: &mut Frame, app: &App, total: usize, area: Rect) {
         toggle("notify", app.config.notify),
         Span::raw("  "),
         toggle("sound", app.config.sound),
+        Span::raw("  "),
+        toggle("update", app.config.auto_update),
     ];
+    if app.update_ready {
+        left.push(Span::styled(
+            "  ⟳ new version ready: restart",
+            Style::new().fg(YELLOW).bold(),
+        ));
+    }
     if !app.config.hidden.is_empty() {
         left.push(Span::styled(
             format!("  {} hidden", app.config.hidden.len()),

@@ -70,6 +70,8 @@ pub enum Msg {
     Files(Vec<Session>),
     Cli(Result<Vec<Session>, String>),
     Started(Result<String, String>),
+    /// The updater installed a new version (its short commit), or failed.
+    Updated(Result<String, String>),
     /// The last messages of one session's conversation.
     Preview {
         key: String,

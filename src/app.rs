@@ -129,6 +129,8 @@ pub struct App {
     pub attention: HashMap<String, Attention>,
     /// The alert sound is due; whoever owns the audio takes it with `mem::take`.
     pub ring: bool,
+    /// A newer version is installed; this one keeps running until restarted.
+    pub update_ready: bool,
     /// The last messages of one session, as the preview worker last reported them.
     pub preview: Option<(String, Vec<Message>)>,
     pub listed: bool,
@@ -156,6 +158,7 @@ impl App {
             toasts: Vec::new(),
             attention: HashMap::new(),
             ring: false,
+            update_ready: false,
             preview: None,
             listed: false,
             error: String::new(),
@@ -191,6 +194,12 @@ impl App {
                 }
                 Err(e) => self.message = format!("start failed: {e}"),
             },
+            Msg::Updated(Ok(version)) => {
+                self.update_ready = true;
+                self.message = format!("Update {version} installed. Restart to use it.");
+                self.ring |= self.config.sound;
+            }
+            Msg::Updated(Err(e)) => self.message = format!("update failed: {e}"),
             Msg::Preview { key, messages } => self.preview = Some((key, messages)),
             Msg::Removed { key, name, result } => match result {
                 Ok(()) => {
@@ -554,6 +563,10 @@ impl App {
             KeyCode::Char('S') => {
                 self.message = format!("Sound {}.", on_off(!self.config.sound));
                 self.change(|c| c.sound = !c.sound);
+            }
+            KeyCode::Char('U') => {
+                self.message = format!("Auto-update {}.", on_off(!self.config.auto_update));
+                self.change(|c| c.auto_update = !c.auto_update);
             }
             _ => {}
         }
@@ -1055,6 +1068,17 @@ mod tests {
         assert_eq!(parse_tags(&long)[0].len(), TAG_CHARS);
         let many: String = (0..30).map(|i| format!("t{i} ")).collect();
         assert_eq!(parse_tags(&many).len(), TAGS_MAX);
+    }
+
+    #[test]
+    fn an_installed_update_asks_for_a_restart_and_u_toggles_it() {
+        let (mut app, dir) = app("update", vec![]);
+        app.receive(Msg::Updated(Ok("abc1234".into())));
+        assert!(app.update_ready && app.ring && app.message.contains("Restart"));
+        assert!(app.config.auto_update);
+        app.key(KeyEvent::from(KeyCode::Char('U')));
+        assert!(!app.config.auto_update);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
