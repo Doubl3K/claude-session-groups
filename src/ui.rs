@@ -3,6 +3,8 @@
 //!
 //! Only plain Unicode symbols are used, so no Nerd Font is needed.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Flex, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -12,24 +14,107 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::app::{App, Input, Kind, Prompt, Row, TOASTS_SHOWN, UNGROUPED};
+use crate::app::{App, Input, Kind, Prompt, Row, TOASTS_SHOWN, Tab, UNGROUPED, on_off};
+use crate::attach::Dock;
 use crate::config::short;
 use crate::data::{Message, PREVIEW_MESSAGES, Role, Session, label, now_ms};
 
-const FG: Color = Color::Rgb(0xc0, 0xca, 0xf5);
-const MUTED: Color = Color::Rgb(0x73, 0x7a, 0xa2);
-const FAINT: Color = Color::Rgb(0x56, 0x5f, 0x89);
-const BORDER: Color = Color::Rgb(0x3b, 0x42, 0x61);
-const SELECTION: Color = Color::Rgb(0x28, 0x34, 0x57);
-const BAR: Color = Color::Rgb(0x16, 0x16, 0x1e);
-const DARK: Color = Color::Rgb(0x1a, 0x1b, 0x26);
-const BLUE: Color = Color::Rgb(0x7a, 0xa2, 0xf7);
-const CYAN: Color = Color::Rgb(0x7d, 0xcf, 0xff);
-const GREEN: Color = Color::Rgb(0x9e, 0xce, 0x6a);
-const YELLOW: Color = Color::Rgb(0xe0, 0xaf, 0x68);
-const MAGENTA: Color = Color::Rgb(0xbb, 0x9a, 0xf7);
-const RED: Color = Color::Rgb(0xf7, 0x76, 0x8e);
-const WHITE: Color = Color::Rgb(0xf5, 0xf5, 0xf5);
+/// Colours in the order of the functions below.
+pub const THEMES: &[(&str, [u32; 14])] = &[
+    (
+        "tokyo-night",
+        [
+            0xc0caf5, 0x737aa2, 0x565f89, 0x3b4261, 0x283457, 0x16161e, 0x1a1b26, 0x7aa2f7,
+            0x7dcfff, 0x9ece6a, 0xe0af68, 0xbb9af7, 0xf7768e, 0xf5f5f5,
+        ],
+    ),
+    (
+        "gruvbox",
+        [
+            0xebdbb2, 0xa89984, 0x7c6f64, 0x504945, 0x3c3836, 0x1d2021, 0x282828, 0x83a598,
+            0x8ec07c, 0xb8bb26, 0xfabd2f, 0xd3869b, 0xfb4934, 0xfbf1c7,
+        ],
+    ),
+    (
+        "nord",
+        [
+            0xd8dee9, 0x8f9bb3, 0x616e88, 0x434c5e, 0x3b4252, 0x242933, 0x2e3440, 0x81a1c1,
+            0x88c0d0, 0xa3be8c, 0xebcb8b, 0xb48ead, 0xbf616a, 0xeceff4,
+        ],
+    ),
+];
+
+static THEME: AtomicUsize = AtomicUsize::new(0);
+
+/// Unknown names fall back to the first theme.
+fn set_theme(name: &str) {
+    THEME.store(
+        THEMES.iter().position(|t| t.0 == name).unwrap_or(0),
+        Ordering::Relaxed,
+    );
+}
+
+fn color(i: usize) -> Color {
+    let rgb = THEMES[THEME.load(Ordering::Relaxed)].1[i];
+    Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+#[allow(non_snake_case)]
+fn FG() -> Color {
+    color(0)
+}
+#[allow(non_snake_case)]
+fn MUTED() -> Color {
+    color(1)
+}
+#[allow(non_snake_case)]
+fn FAINT() -> Color {
+    color(2)
+}
+#[allow(non_snake_case)]
+fn BORDER() -> Color {
+    color(3)
+}
+#[allow(non_snake_case)]
+fn SELECTION() -> Color {
+    color(4)
+}
+#[allow(non_snake_case)]
+fn BAR() -> Color {
+    color(5)
+}
+#[allow(non_snake_case)]
+fn DARK() -> Color {
+    color(6)
+}
+#[allow(non_snake_case)]
+fn BLUE() -> Color {
+    color(7)
+}
+#[allow(non_snake_case)]
+fn CYAN() -> Color {
+    color(8)
+}
+#[allow(non_snake_case)]
+fn GREEN() -> Color {
+    color(9)
+}
+#[allow(non_snake_case)]
+fn YELLOW() -> Color {
+    color(10)
+}
+#[allow(non_snake_case)]
+fn MAGENTA() -> Color {
+    color(11)
+}
+#[allow(non_snake_case)]
+fn RED() -> Color {
+    color(12)
+}
+#[allow(non_snake_case)]
+fn WHITE() -> Color {
+    color(13)
+}
 
 /// One animation step; what moves counts them (see `PAC_TICKS`, `FLASH_TICKS`).
 const TICK_MS: u64 = 90;
@@ -61,17 +146,23 @@ const AGE_COLUMN: usize = 6;
 const KEYS: &[(&str, &str)] = &[
     ("↑ ↓  j k", "Move"),
     ("Enter  Space  →", "Open a session · fold a group"),
-    ("n", "New group (just a name)"),
+    ("n", "New group; a/b puts b inside a, Tab completes"),
     ("m", "Move the session into a group"),
     ("J  K", "Move the group down · up"),
-    ("x", "Delete the group (sessions stay)"),
+    ("x", "Delete the group and its subgroups (sessions stay)"),
     ("a  A", "Archive · restore the group · show the archive"),
     ("Ctrl+H  ⌫", "Hide the session"),
     ("H", "Show all hidden sessions"),
-    ("r  t  e", "Rename · tag · describe the session"),
+    (
+        "r  t  e",
+        "Rename · tag · describe the session (e: group too)",
+    ),
     ("d", "Remove the session (asks first)"),
     ("c", "New session (asks for a directory)"),
+    ("i", "New session in this group, here: type the task"),
     ("N  S", "Toggle alerts (toast, flash) · sound"),
+    ("p", "Open sessions in the info pane · or full screen"),
+    (".", "Settings: general · themes"),
     ("?", "This list"),
     ("q", "Quit"),
     ("← Ctrl+Z", "In a session: back here"),
@@ -84,31 +175,110 @@ pub fn draw(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState) ->
 }
 
 fn draw_at(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState, now: u64) -> Rect {
+    set_theme(&app.config.theme);
     let area = frame.area();
     let [body, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let step = tick(now);
 
-    let (list_area, preview) = if body.width >= PREVIEW_MIN_WIDTH {
-        let [left, right] =
-            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-                .areas(body);
-        (left, Some(right))
-    } else {
-        (body, None)
-    };
+    let (list_area, preview) = split(body);
     let rows_area = draw_list(frame, app, rows, list, list_area, (now, step));
     if let Some(preview) = preview {
-        draw_preview(frame, app, rows.get(app.index), preview, now);
+        match &app.dock {
+            Some(dock) => draw_dock(frame, dock, app.dock_focus, rows.get(app.index), preview),
+            None => draw_preview(frame, app, rows.get(app.index), preview, now),
+        }
     }
     draw_status(frame, app, rows.len(), status);
     draw_toasts(frame, app, body, now);
     if app.help {
         draw_help(frame, area);
     }
+    if let Some(tab) = app.settings {
+        draw_settings(frame, app, tab, area);
+    }
     if let Some(input) = &app.input {
-        draw_prompt(frame, input, area);
+        draw_prompt(frame, input, app.suggestion().as_deref(), area);
     }
     rows_area
+}
+
+/// The list and, on a wide enough terminal, the info pane beside it.
+fn split(body: Rect) -> (Rect, Option<Rect>) {
+    if body.width < PREVIEW_MIN_WIDTH {
+        return (body, None);
+    }
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
+    (left, Some(right))
+}
+
+/// Columns and rows a docked session gets on a terminal of `size`; none when the
+/// terminal is too narrow for an info pane.
+pub fn dock_size((width, height): (u16, u16)) -> Option<(u16, u16)> {
+    let body = Rect::new(0, 0, width, height.saturating_sub(1));
+    let pane = split(body).1?;
+    let inner = Block::bordered().inner(pane);
+    (inner.width > 0 && inner.height > 0).then_some((inner.width, inner.height))
+}
+
+/// A session running inside the info pane: its screen, cell by cell.
+fn draw_dock(frame: &mut Frame, dock: &Dock, focused: bool, row: Option<&Row>, area: Rect) {
+    let name = row
+        .and_then(|r| r.session.as_ref())
+        .map_or("", |s| s.name.as_str());
+    let hint = if focused { " · ← back" } else { "" };
+    let title = fit(
+        &format!("{name}{hint}"),
+        usize::from(area.width).saturating_sub(6),
+    );
+    let block = panel(
+        title,
+        if focused { BLUE() } else { MUTED() },
+        if focused { BLUE() } else { BORDER() },
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let parser = dock.screen();
+    let screen = parser.screen();
+    let (rows, cols) = screen.size();
+    for y in 0..inner.height.min(rows) {
+        for x in 0..inner.width.min(cols) {
+            let Some(cell) = screen.cell(y, x).filter(|c| !c.is_wide_continuation()) else {
+                continue;
+            };
+            let text = cell.contents();
+            let mut style = Style::new()
+                .fg(vt_color(cell.fgcolor()))
+                .bg(vt_color(cell.bgcolor()));
+            for (on, m) in [
+                (cell.bold(), Modifier::BOLD),
+                (cell.italic(), Modifier::ITALIC),
+                (cell.underline(), Modifier::UNDERLINED),
+                (cell.inverse(), Modifier::REVERSED),
+            ] {
+                if on {
+                    style = style.add_modifier(m);
+                }
+            }
+            frame.buffer_mut()[(inner.x + x, inner.y + y)]
+                .set_symbol(if text.is_empty() { " " } else { &text })
+                .set_style(style);
+        }
+    }
+    if focused && !screen.hide_cursor() {
+        let (y, x) = screen.cursor_position();
+        if x < inner.width && y < inner.height {
+            frame.set_cursor_position((inner.x + x, inner.y + y));
+        }
+    }
+}
+
+fn vt_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
 }
 
 /// The index of the row under a mouse position, given where the rows are drawn and
@@ -143,14 +313,14 @@ fn draw_list(
     let sessions = rows.iter().filter(|r| r.session.is_some()).count();
     // the archive is told apart at a glance: another title and another colour
     let (title, accent) = if app.archive {
-        ("Archive", YELLOW)
+        ("Archive", YELLOW())
     } else {
-        ("Sessions", BLUE)
+        ("Sessions", BLUE())
     };
     let block = panel(title.into(), accent, accent).title_top(
         Line::from(Span::styled(
             format!(" {sessions} "),
-            Style::new().fg(MUTED),
+            Style::new().fg(MUTED()),
         ))
         .right_aligned(),
     );
@@ -160,18 +330,18 @@ fn draw_list(
     if rows.is_empty() {
         let text = if app.archive {
             vec![
-                Line::from("The archive is empty").fg(MUTED),
+                Line::from("The archive is empty").fg(MUTED()),
                 Line::from(""),
-                Line::from("a  on a group moves it here    Shift+A  back").fg(FAINT),
+                Line::from("a  on a group moves it here    Shift+A  back").fg(FAINT()),
             ]
         } else if app.listed {
             vec![
-                Line::from("No sessions yet").fg(MUTED),
+                Line::from("No sessions yet").fg(MUTED()),
                 Line::from(""),
-                Line::from("n  new group    c  new session").fg(FAINT),
+                Line::from("n  new group    c  new session    i  quick session").fg(FAINT()),
             ]
         } else {
-            vec![Line::from("Loading…").fg(MUTED)]
+            vec![Line::from("Loading…").fg(MUTED())]
         };
         let [middle] = Layout::vertical([Constraint::Length(text.len() as u16)])
             .flex(Flex::Center)
@@ -198,7 +368,7 @@ fn draw_list(
             .end_symbol(None)
             .track_symbol(None)
             .thumb_symbol("▐")
-            .thumb_style(Style::new().fg(FAINT));
+            .thumb_style(Style::new().fg(FAINT()));
         let mut state = ScrollbarState::new(rows.len()).position(app.index);
         frame.render_stateful_widget(bar, area.inner(Margin::new(0, 1)), &mut state);
     }
@@ -208,12 +378,12 @@ fn draw_list(
 /// Icon and colour for a session state.
 fn state_look(state: &str) -> (&'static str, Color) {
     match state {
-        "working" => ("●", YELLOW),
-        "blocked" => ("◆", MAGENTA),
-        "done" => ("✓", GREEN),
-        "failed" => ("✗", RED),
-        "stopped" => ("○", FAINT),
-        _ => ("◌", FAINT),
+        "working" => ("●", YELLOW()),
+        "blocked" => ("◆", MAGENTA()),
+        "done" => ("✓", GREEN()),
+        "failed" => ("✗", RED()),
+        "stopped" => ("○", FAINT()),
+        _ => ("◌", FAINT()),
     }
 }
 
@@ -253,17 +423,17 @@ fn state_spans(s: &Session, step: u64) -> Vec<Span<'static>> {
         let used = before + 1 + after.chars().count();
         return vec![
             Span::raw(" ".repeat(before)),
-            Span::styled(shape.to_string(), Style::new().fg(YELLOW).bold()),
-            Span::styled(after, Style::new().fg(YELLOW)),
+            Span::styled(shape.to_string(), Style::new().fg(YELLOW()).bold()),
+            Span::styled(after, Style::new().fg(YELLOW())),
             Span::raw(" ".repeat(STATE_COLUMNS - used)),
         ];
     }
     let (icon, color) = state_look(&s.state);
     let label_style = match s.state.as_str() {
-        "blocked" => Style::new().fg(MAGENTA).bold(),
-        "failed" => Style::new().fg(RED),
-        "done" => Style::new().fg(MUTED),
-        _ => Style::new().fg(FAINT),
+        "blocked" => Style::new().fg(MAGENTA()).bold(),
+        "failed" => Style::new().fg(RED()),
+        "done" => Style::new().fg(MUTED()),
+        _ => Style::new().fg(FAINT()),
     };
     vec![
         Span::styled(icon, Style::new().fg(color)),
@@ -279,9 +449,9 @@ fn flash(kind: Kind, step: u64) -> Option<Color> {
         return None;
     }
     Some(match kind {
-        Kind::Input => WHITE,
-        Kind::Done => GREEN,
-        Kind::Failed => RED,
+        Kind::Input => WHITE(),
+        Kind::Done => GREEN(),
+        Kind::Failed => RED(),
     })
 }
 
@@ -297,21 +467,22 @@ fn line(app: &App, row: &Row, next: Option<&Row>, at: At) -> Line<'static> {
     let warm = s.warm(now);
     // a bar marks the cursor; a green tick in the gutter marks a warm session
     let gutter = if selected {
-        Span::styled("▌", Style::new().fg(BLUE))
+        Span::styled("▌", Style::new().fg(BLUE()))
     } else if warm {
-        Span::styled("▎", Style::new().fg(GREEN))
+        Span::styled("▎", Style::new().fg(GREEN()))
     } else {
         Span::raw(" ")
     };
     let last = next.is_none_or(|r| r.session.is_none());
-    let guide = Span::styled(if last { " ╰─ " } else { " ├─ " }, Style::new().fg(FAINT));
+    let guide = Span::styled(if last { " ╰─ " } else { " ├─ " }, Style::new().fg(FAINT()));
     let name_style = if warm {
-        Style::new().fg(FG).bold()
+        Style::new().fg(FG()).bold()
     } else {
-        Style::new().fg(MUTED)
+        Style::new().fg(MUTED())
     };
     let tag = if s.interactive { " [interactive]" } else { "" };
-    let room = width.saturating_sub(PREFIX + AGE_COLUMN);
+    let indent = 2 * row.depth; // the same step as the group headers
+    let room = width.saturating_sub(PREFIX + AGE_COLUMN + indent);
     let name = fit(&s.name, room.saturating_sub(tag.len()));
     let used = Line::from(format!("{name}{tag}")).width();
     // tags take whatever the name leaves over, when that is enough to read
@@ -325,28 +496,28 @@ fn line(app: &App, row: &Row, next: Option<&Row>, at: At) -> Line<'static> {
         fit(&format!("  {}", chips.join(" ")), left)
     };
     let padding = left.saturating_sub(Line::from(chips.as_str()).width());
-    let mut spans = vec![gutter, guide];
+    let mut spans = vec![gutter, Span::raw(" ".repeat(indent)), guide];
     spans.extend(state_spans(s, step));
     spans.extend([
         Span::styled(name, name_style),
-        Span::styled(tag, Style::new().fg(FAINT)),
-        Span::styled(chips, Style::new().fg(CYAN)),
+        Span::styled(tag, Style::new().fg(FAINT())),
+        Span::styled(chips, Style::new().fg(CYAN())),
         Span::raw(" ".repeat(padding)),
         Span::styled(
             format!(" {:>4} ", age(now, s.active)),
-            Style::new().fg(FAINT),
+            Style::new().fg(FAINT()),
         ),
     ]);
     if selected {
         for span in &mut spans {
-            span.style = span.style.bg(SELECTION);
+            span.style = span.style.bg(SELECTION());
         }
     }
     if let Some(kind) = app.attention.get(&s.key).map(|a| a.kind)
         && let Some(bg) = flash(kind, step)
     {
         for span in &mut spans {
-            span.style = span.style.fg(DARK).bg(bg).bold();
+            span.style = span.style.fg(DARK()).bg(bg).bold();
         }
     }
     Line::from(spans)
@@ -354,32 +525,46 @@ fn line(app: &App, row: &Row, next: Option<&Row>, at: At) -> Line<'static> {
 
 fn header(app: &App, row: &Row, selected: bool, width: usize) -> Line<'static> {
     let folded = app.config.collapsed.contains(&row.group);
-    let color = if row.group == UNGROUPED { MUTED } else { BLUE };
+    let color = if row.group == UNGROUPED {
+        MUTED()
+    } else {
+        BLUE()
+    };
     let total: usize = row.states.iter().map(|(_, n)| n).sum();
     let mut spans = vec![
         if selected {
-            Span::styled("▌", Style::new().fg(BLUE))
+            Span::styled("▌", Style::new().fg(BLUE()))
         } else {
             Span::raw(" ")
         },
-        Span::styled(if folded { " ▸ " } else { " ▾ " }, Style::new().fg(FAINT)),
-        Span::styled(row.group.clone(), Style::new().fg(color).bold()),
+        Span::raw("  ".repeat(row.depth)),
+        Span::styled(if folded { " ▸ " } else { " ▾ " }, Style::new().fg(FAINT())),
+        Span::styled(row.label.clone(), Style::new().fg(color).bold()),
     ];
     if total == 0 {
-        spans.push(Span::styled("  empty", Style::new().fg(FAINT).italic()));
+        spans.push(Span::styled("  empty", Style::new().fg(FAINT()).italic()));
     }
     for (state, n) in &row.states {
         let (icon, color) = state_look(state);
         spans.push(Span::raw("  "));
         spans.push(Span::styled(icon, Style::new().fg(color)));
-        spans.push(Span::styled(format!(" {n}"), Style::new().fg(MUTED)));
+        spans.push(Span::styled(format!(" {n}"), Style::new().fg(MUTED())));
+    }
+    if let Some(note) = app.config.group_notes.get(&row.group) {
+        let room = width.saturating_sub(Line::from(spans.clone()).width() + 4);
+        if room > 3 {
+            spans.push(Span::styled(
+                format!("  {}", fit(note, room)),
+                Style::new().fg(FAINT()).italic(),
+            ));
+        }
     }
     if selected {
         // the colour has to reach the right edge, so it is painted as spaces
         let used = Line::from(spans.clone()).width();
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
         for span in &mut spans {
-            span.style = span.style.bg(SELECTION);
+            span.style = span.style.bg(SELECTION());
         }
     }
     Line::from(spans)
@@ -425,7 +610,7 @@ fn draw_preview(frame: &mut Frame, app: &App, row: Option<&Row>, area: Rect, now
         None => String::new(),
     };
     let title = fit(&title, usize::from(area.width).saturating_sub(6));
-    let block = panel(title, MUTED, BORDER);
+    let block = panel(title, MUTED(), BORDER());
     let inner = block.inner(area);
     let size = (usize::from(inner.width), usize::from(inner.height));
     // the text is wrapped here, to know how many messages fit
@@ -480,13 +665,16 @@ fn head_of(text: &str, width: usize) -> &str {
 }
 
 fn field(name: &str, value: Vec<Span<'static>>) -> Line<'static> {
-    let mut spans = vec![Span::styled(format!(" {name:<6}"), Style::new().fg(FAINT))];
+    let mut spans = vec![Span::styled(
+        format!(" {name:<6}"),
+        Style::new().fg(FAINT()),
+    )];
     spans.extend(value);
     Line::from(spans)
 }
 
 fn plain(text: String) -> Span<'static> {
-    Span::styled(text, Style::new().fg(FG))
+    Span::styled(text, Style::new().fg(FG()))
 }
 
 fn preview_text(app: &App, row: &Row, now: u64, size: (usize, usize)) -> Text<'static> {
@@ -503,13 +691,24 @@ fn preview_text(app: &App, row: &Row, now: u64, size: (usize, usize)) -> Text<'s
             ));
         }
         if row.states.is_empty() {
-            lines.push(Line::from(" empty").fg(FAINT).italic());
+            lines.push(Line::from(" empty").fg(FAINT()).italic());
+        }
+        if let Some(note) = app.config.group_notes.get(&row.group) {
+            lines.push(Line::from(""));
+            for (i, part) in wrap(note, size.0.saturating_sub(8)).into_iter().enumerate() {
+                let label = if i == 0 { "note" } else { "" };
+                lines.push(field(
+                    label,
+                    vec![Span::styled(part, Style::new().fg(YELLOW()))],
+                ));
+            }
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(" Enter  fold").fg(FAINT));
+        lines.push(Line::from(" Enter  fold").fg(FAINT()));
+        lines.push(Line::from(" e      describe").fg(FAINT()));
         if row.group != UNGROUPED {
-            lines.push(Line::from(" J K    reorder").fg(FAINT));
-            lines.push(Line::from(" x      delete group").fg(FAINT));
+            lines.push(Line::from(" J K    reorder").fg(FAINT()));
+            lines.push(Line::from(" x      delete group").fg(FAINT()));
         }
         return Text::from(lines);
     };
@@ -525,8 +724,8 @@ fn message_lines(messages: &[Message], width: usize, room: usize) -> Vec<Line<'s
     let mut used = 0;
     for message in messages.iter().rev() {
         let (name, color) = match message.role {
-            Role::User => ("you", BLUE),
-            Role::Claude => ("claude", MAGENTA),
+            Role::User => ("you", BLUE()),
+            Role::Claude => ("claude", MAGENTA()),
         };
         let mut body = wrap(&message.text, width.saturating_sub(2));
         if body.len() > MESSAGE_LINES {
@@ -541,7 +740,7 @@ fn message_lines(messages: &[Message], width: usize, room: usize) -> Vec<Line<'s
         ))];
         block.extend(
             body.into_iter()
-                .map(|l| Line::from(format!("  {l}")).fg(FG)),
+                .map(|l| Line::from(format!("  {l}")).fg(FG())),
         );
         // a gap between messages, except above the oldest one that is shown
         let needed = block.len() + usize::from(!blocks.is_empty());
@@ -574,11 +773,11 @@ fn session_lines(
 ) -> Vec<Line<'static>> {
     let (icon, color) = state_look(&s.state);
     let warmth = match (s.warm(now), s.active) {
-        (true, _) => Span::styled(" · warm, context cached", Style::new().fg(GREEN)),
-        (false, 0) => Span::styled(" · cold", Style::new().fg(FAINT)),
+        (true, _) => Span::styled(" · warm, context cached", Style::new().fg(GREEN())),
+        (false, 0) => Span::styled(" · cold", Style::new().fg(FAINT())),
         (false, then) => Span::styled(
             format!(" · cold, last active {} ago", age(now, then)),
-            Style::new().fg(FAINT),
+            Style::new().fg(FAINT()),
         ),
     };
     let mut lines = vec![
@@ -593,7 +792,7 @@ fn session_lines(
         ),
         field(
             "group",
-            vec![Span::styled(row.group.clone(), Style::new().fg(BLUE))],
+            vec![Span::styled(row.group.clone(), Style::new().fg(BLUE()))],
         ),
         field("dir", vec![plain(short(&s.cwd))]),
         field(
@@ -601,11 +800,34 @@ fn session_lines(
             vec![plain(s.id.clone().unwrap_or_else(|| "interactive".into()))],
         ),
     ];
+    if let Some((_, tokens)) = app.context.as_ref().filter(|(key, _)| *key == s.key) {
+        // shortcut: the window size is not in the conversation file; 200k unless the
+        // context already holds more, then 1M
+        let window = if *tokens > 200_000 {
+            1_000_000.0
+        } else {
+            200_000.0
+        };
+        let used = *tokens as f64 / window * 100.0;
+        lines.push(field(
+            "ctx",
+            vec![
+                Span::styled(
+                    format!("{used:.0}%"),
+                    Style::new().fg(usage_color(used)).bold(),
+                ),
+                Span::styled(
+                    format!("  {}k / {}k", tokens / 1000, window as u64 / 1000),
+                    Style::new().fg(FAINT()),
+                ),
+            ],
+        ));
+    }
     if let Some(tags) = app.config.tags.get(&s.key) {
         let chips = tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>();
         lines.push(field(
             "tags",
-            vec![Span::styled(chips.join(" "), Style::new().fg(CYAN))],
+            vec![Span::styled(chips.join(" "), Style::new().fg(CYAN()))],
         ));
     }
     if let Some(note) = app.config.notes.get(&s.key) {
@@ -614,26 +836,26 @@ fn session_lines(
             let label = if i == 0 { "note" } else { "" };
             lines.push(field(
                 label,
-                vec![Span::styled(part, Style::new().fg(YELLOW))],
+                vec![Span::styled(part, Style::new().fg(YELLOW()))],
             ));
         }
     }
     if app.config.hidden.contains(&s.key) {
         lines.push(field(
             "",
-            vec![Span::styled("hidden", Style::new().fg(YELLOW))],
+            vec![Span::styled("hidden", Style::new().fg(YELLOW()))],
         ));
     }
 
     lines.push(Line::from(""));
-    lines.push(Line::from(format!(" ── last {PREVIEW_MESSAGES} messages ──")).fg(FAINT));
+    lines.push(Line::from(format!(" ── last {PREVIEW_MESSAGES} messages ──")).fg(FAINT()));
     let room = height.saturating_sub(lines.len());
     let messages = match &app.preview {
         Some((key, messages)) if *key == s.key => Some(messages),
         _ => None,
     };
     match messages {
-        None => lines.push(Line::from(" loading…").fg(FAINT).italic()),
+        None => lines.push(Line::from(" loading…").fg(FAINT()).italic()),
         Some(messages) if messages.is_empty() => {
             // nothing readable in the conversation: show what the job says about itself
             let detail: String = s.detail.chars().take(PREVIEW_CHARS).collect();
@@ -643,7 +865,7 @@ fn session_lines(
                 detail
             };
             for part in wrap(&text, width.saturating_sub(2)).into_iter().take(room) {
-                lines.push(Line::from(format!(" {part}")).fg(MUTED));
+                lines.push(Line::from(format!(" {part}")).fg(MUTED()));
             }
         }
         Some(messages) => lines.extend(message_lines(messages, width, room)),
@@ -651,49 +873,83 @@ fn session_lines(
     lines
 }
 
+fn usage_color(percent: f64) -> Color {
+    match percent {
+        p if p >= 85.0 => RED(),
+        p if p >= 60.0 => YELLOW(),
+        _ => BLUE(),
+    }
+}
+
+/// `5h 12% 2h10m  7d 37%`: the account's plan windows, with the time left on the
+/// first one.
+fn usage_spans(app: &App, now_secs: u64) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (name, reset, used) in &app.usage {
+        spans.push(Span::styled(format!("{name} "), Style::new().fg(CYAN())));
+        spans.push(Span::styled(
+            format!("{used:.0}%"),
+            Style::new().fg(usage_color(*used)).bold(),
+        ));
+        if *name == "5h" {
+            let left = reset.saturating_sub(now_secs);
+            let time = if left >= 3600 {
+                format!(" {}h{:02}m", left / 3600, left % 3600 / 60)
+            } else {
+                format!(" {}m", left / 60)
+            };
+            spans.push(Span::styled(time, Style::new().fg(FAINT())));
+        }
+        spans.push(Span::raw("  "));
+    }
+    spans
+}
+
 fn draw_status(frame: &mut Frame, app: &App, total: usize, area: Rect) {
     let (mode, bg) = if app.help {
-        (" HELP ", MAGENTA)
+        (" HELP ", MAGENTA())
     } else if app.input.is_some() {
-        (" INPUT ", GREEN)
+        (" INPUT ", GREEN())
     } else if app.archive {
-        (" ARCHIVE ", YELLOW)
+        (" ARCHIVE ", YELLOW())
     } else {
-        (" NORMAL ", BLUE)
+        (" NORMAL ", BLUE())
     };
     let toggle = |name: &'static str, on: bool| {
         if on {
-            Span::styled(name, Style::new().fg(GREEN))
+            Span::styled(name, Style::new().fg(GREEN()))
         } else {
             Span::styled(
                 name,
-                Style::new().fg(FAINT).add_modifier(Modifier::CROSSED_OUT),
+                Style::new().fg(FAINT()).add_modifier(Modifier::CROSSED_OUT),
             )
         }
     };
     let mut left = vec![
-        Span::styled(mode, Style::new().fg(DARK).bg(bg).bold()),
+        Span::styled(mode, Style::new().fg(DARK()).bg(bg).bold()),
         Span::raw("  "),
         toggle("notify", app.config.notify),
         Span::raw("  "),
         toggle("sound", app.config.sound),
+        Span::raw("  "),
+        toggle("dock", app.config.dock),
     ];
     if !app.config.hidden.is_empty() {
         left.push(Span::styled(
             format!("  {} hidden", app.config.hidden.len()),
-            Style::new().fg(YELLOW),
+            Style::new().fg(YELLOW()),
         ));
     }
     if !app.archive && !app.config.archived.is_empty() {
         left.push(Span::styled(
             format!("  {} archived", app.config.archived.len()),
-            Style::new().fg(MUTED),
+            Style::new().fg(MUTED()),
         ));
     }
     let (text, color) = if app.error.is_empty() {
-        (app.message.as_str(), FG)
+        (app.message.as_str(), FG())
     } else {
-        (app.error.as_str(), RED)
+        (app.error.as_str(), RED())
     };
     if !text.is_empty() {
         left.push(Span::styled(format!("  {text}"), Style::new().fg(color)));
@@ -703,13 +959,14 @@ fn draw_status(frame: &mut Frame, app: &App, total: usize, area: Rect) {
     } else {
         format!(" {}/{total} ", app.index + 1)
     };
-    let right = Line::from(vec![
-        Span::styled(position, Style::new().fg(FG).bg(SELECTION)),
-        Span::styled(" ? help ", Style::new().fg(MUTED)),
-    ])
-    .right_aligned();
+    let mut right = usage_spans(app, now_ms() / 1000);
+    right.extend([
+        Span::styled(position, Style::new().fg(FG()).bg(SELECTION())),
+        Span::styled(" . settings  ? help ", Style::new().fg(MUTED())),
+    ]);
+    let right = Line::from(right).right_aligned();
     frame.render_widget(
-        Paragraph::new(Line::from(left)).style(Style::new().bg(BAR)),
+        Paragraph::new(Line::from(left)).style(Style::new().bg(BAR())),
         area,
     );
     frame.render_widget(Paragraph::new(right), area);
@@ -730,7 +987,7 @@ fn popup_block(title: String, color: Color) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(color))
-        .style(Style::new().bg(BAR))
+        .style(Style::new().bg(BAR()))
         .title(Line::from(Span::styled(
             format!(" {title} "),
             Style::new().fg(color).bold(),
@@ -751,16 +1008,16 @@ fn draw_toasts(frame: &mut Frame, app: &App, area: Rect, now: u64) {
         }
         let rect = Rect::new(area.right() - width - 1, y, width, 3);
         let (title, color) = match toast.kind {
-            Kind::Done => ("✓ Done", GREEN),
-            Kind::Input => ("◆ Needs input", WHITE),
-            Kind::Failed => ("✗ Failed", RED),
+            Kind::Done => ("✓ Done", GREEN()),
+            Kind::Input => ("◆ Needs input", WHITE()),
+            Kind::Failed => ("✗ Failed", RED()),
         };
         let block = popup_block(title.into(), color);
         let inner = block.inner(rect);
         let name = fit(&toast.name, usize::from(inner.width).saturating_sub(2));
         frame.render_widget(Clear, rect);
         frame.render_widget(block, rect);
-        frame.render_widget(Line::from(format!(" {name}")).fg(FG), inner);
+        frame.render_widget(Line::from(format!(" {name}")).fg(FG()), inner);
     }
 }
 
@@ -770,13 +1027,78 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         .iter()
         .map(|(key, what)| {
             Line::from(vec![
-                Span::styled(format!(" {key:<14}"), Style::new().fg(YELLOW).bold()),
-                Span::styled(*what, Style::new().fg(FG)),
+                Span::styled(format!(" {key:<14}"), Style::new().fg(YELLOW()).bold()),
+                Span::styled(*what, Style::new().fg(FG())),
             ])
         })
         .collect();
-    let block = popup_block("Keys".into(), MAGENTA).title_bottom(
-        Line::from(Span::styled(" any key closes ", Style::new().fg(FAINT))).right_aligned(),
+    let block = popup_block("Keys".into(), MAGENTA()).title_bottom(
+        Line::from(Span::styled(" any key closes ", Style::new().fg(FAINT()))).right_aligned(),
+    );
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
+    let rect = centered(area, 44, 9);
+    let tab_label = |t: Tab, text: &'static str| {
+        let style = if t == tab {
+            Style::new().fg(DARK()).bg(BLUE()).bold()
+        } else {
+            Style::new().fg(MUTED())
+        };
+        Span::styled(text, style)
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(" "),
+            tab_label(Tab::General, " (g)eneral "),
+            Span::raw(" "),
+            tab_label(Tab::Themes, " (t)hemes "),
+        ]),
+        Line::from(""),
+    ];
+    let c = &app.config;
+    let items: Vec<(String, bool)> = match tab {
+        Tab::General => [
+            ("Alerts (toast, flash)", c.notify),
+            ("Sound", c.sound),
+            ("Sessions in the info pane", c.dock),
+        ]
+        .map(|(name, on)| (format!("{name:<27}{}", on_off(on)), on))
+        .into(),
+        Tab::Themes => THEMES
+            .iter()
+            .map(|t| {
+                (
+                    t.0.to_string(),
+                    t.0 == c.theme || (c.theme.is_empty() && t.0 == THEMES[0].0),
+                )
+            })
+            .collect(),
+    };
+    for (i, (text, on)) in items.into_iter().enumerate() {
+        let mark = if tab == Tab::Themes && on {
+            "● "
+        } else {
+            "  "
+        };
+        let style = if i == app.setting {
+            Style::new().fg(FG()).bg(SELECTION())
+        } else {
+            Style::new().fg(FG())
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {mark}{text:<38}"),
+            style,
+        )));
+    }
+    let block = popup_block("Settings".into(), MAGENTA()).title_bottom(
+        Line::from(Span::styled(
+            " Tab switch · Enter set · Esc close ",
+            Style::new().fg(FAINT()),
+        ))
+        .right_aligned(),
     );
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(block), rect);
@@ -785,34 +1107,38 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 /// The question before a session is removed.
 fn draw_confirm(frame: &mut Frame, name: &str, area: Rect) {
     let rect = centered(area, 64, 4);
-    let block = popup_block("Remove session".into(), RED).title_bottom(
+    let block = popup_block("Remove session".into(), RED()).title_bottom(
         Line::from(Span::styled(
             " y confirm · any other key cancels ",
-            Style::new().fg(FAINT),
+            Style::new().fg(FAINT()),
         ))
         .right_aligned(),
     );
     let inner = block.inner(rect);
     let name = fit(name, usize::from(inner.width).saturating_sub(4));
     let lines = vec![
-        Line::from(format!(" Remove “{name}”?")).fg(FG),
-        Line::from(" Its conversation is kept; a worktree goes only if safe.").fg(MUTED),
+        Line::from(format!(" Remove “{name}”?")).fg(FG()),
+        Line::from(" Its conversation is kept; a worktree goes only if safe.").fg(MUTED()),
     ];
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_prompt(frame: &mut Frame, input: &Input, area: Rect) {
+fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area: Rect) {
     let (title, completes) = match &input.prompt {
         Prompt::Remove { name, .. } => return draw_confirm(frame, name, area),
-        Prompt::NewGroup => ("New group".to_string(), false),
+        Prompt::NewGroup => ("New group (a/b nests it)".to_string(), true),
         Prompt::Move { .. } => ("Move to group".to_string(), true),
         Prompt::Rename { .. } => ("Rename session".to_string(), false),
         Prompt::Tags { .. } => ("Tags (comma separated)".to_string(), false),
         Prompt::Describe { .. } => ("Description".to_string(), false),
+        Prompt::DescribeGroup { group } => (format!("Description of {group}"), false),
         Prompt::StartDir => ("Directory for the new session".to_string(), true),
-        Prompt::Task { dir } => (format!("Task in {}", short(dir)), false),
+        Prompt::Task { dir, group } => match group {
+            Some(g) => (format!("New session in {g} · {}", short(dir)), false),
+            None => (format!("Task in {}", short(dir)), false),
+        },
     };
     let hint = if completes {
         " Tab complete · Enter ok · Esc cancel "
@@ -820,8 +1146,8 @@ fn draw_prompt(frame: &mut Frame, input: &Input, area: Rect) {
         " Enter ok · Esc cancel "
     };
     let rect = centered(area, 64, 3);
-    let block = popup_block(title, CYAN)
-        .title_bottom(Line::from(Span::styled(hint, Style::new().fg(FAINT))).right_aligned());
+    let block = popup_block(title, CYAN())
+        .title_bottom(Line::from(Span::styled(hint, Style::new().fg(FAINT()))).right_aligned());
     let inner = block.inner(rect);
     // show the end of a line that is too long
     let mut shown = format!(" {}", input.text);
@@ -831,12 +1157,29 @@ fn draw_prompt(frame: &mut Frame, input: &Input, area: Rect) {
     let end = Line::from(shown.as_str()).width() as u16;
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    frame.render_widget(Line::from(Span::styled(shown, Style::new().fg(FG))), inner);
+    // what Tab would write: the missing end of the name, or the whole name when it differs
+    let ghost = suggestion.map(|s| match s.strip_prefix(input.text.as_str()) {
+        Some(rest) => rest.to_string(),
+        None => format!("  ⇥ {s}"),
+    });
+    let line = Line::from(vec![
+        Span::styled(shown, Style::new().fg(FG())),
+        Span::styled(ghost.unwrap_or_default(), Style::new().fg(FAINT())),
+    ]);
+    frame.render_widget(line, inner);
     frame.set_cursor_position((inner.x + end, inner.y));
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_docked_session_needs_the_info_pane() {
+        assert_eq!(dock_size((80, 30)), None);
+        let (cols, rows) = dock_size((120, 31)).unwrap();
+        assert_eq!(rows, 28); // status line and the pane's border take three rows
+        assert!(cols > 40 && cols < 50);
+    }
+
     use super::*;
     use crate::config::Config;
     use crate::data::Msg;
@@ -851,6 +1194,24 @@ mod tests {
         assert_eq!(age(1_000_000, 1_000_000 - 5 * 60_000), "5m");
         assert_eq!(age(100_000_000, 100_000_000 - 3 * 3_600_000), "3h");
         assert_eq!(age(1_000_000_000, 1_000_000_000 - 2 * 86_400_000), "2d");
+    }
+
+    #[test]
+    fn sessions_line_up_under_their_nested_group() {
+        let mut app = sample();
+        app.config.groups = vec!["Work".into(), "Work/Sub".into()];
+        app.config.assign.insert("id0".into(), "Work/Sub".into());
+        let out = render(&mut app, 80, 20);
+        // the group's arrow and its sessions' guide share a column
+        let column = |line: &str, c: &[char]| line.chars().position(|x| c.contains(&x)).unwrap();
+        let sub_arrow = out.lines().find(|l| l.contains("Sub")).unwrap();
+        let sub_arrow = column(sub_arrow, &['▾']);
+        let guide = out
+            .lines()
+            .find(|l| l.contains("session number 0"))
+            .unwrap();
+        let guide = column(guide, &['╰', '├']);
+        assert_eq!(sub_arrow, guide);
     }
 
     #[test]
@@ -922,7 +1283,7 @@ mod tests {
             "needs input",
             "session number 0",
             "NORMAL",
-            "? help",
+            ". settings  ? help",
             "1/6",
         ] {
             assert!(
@@ -1009,10 +1370,10 @@ mod tests {
 
     #[test]
     fn rows_that_wait_flash_in_their_colour_and_then_go_back() {
-        assert_eq!(flash(Kind::Input, 0), Some(WHITE));
-        assert_eq!(flash(Kind::Done, 4), Some(GREEN));
+        assert_eq!(flash(Kind::Input, 0), Some(WHITE()));
+        assert_eq!(flash(Kind::Done, 4), Some(GREEN()));
         assert_eq!(flash(Kind::Done, 5), None);
-        assert_eq!(flash(Kind::Failed, 10), Some(RED));
+        assert_eq!(flash(Kind::Failed, 10), Some(RED()));
 
         let mut app = sample();
         let waiting = |kind| crate::app::Attention {
@@ -1034,8 +1395,8 @@ mod tests {
             let line = line(&app, row.unwrap(), None, at(step));
             line.spans.iter().map(|s| s.style.bg).collect::<Vec<_>>()
         };
-        assert!(backgrounds("id2", 0).iter().all(|bg| *bg == Some(GREEN)));
-        assert!(backgrounds("id1", 0).iter().all(|bg| *bg == Some(WHITE)));
+        assert!(backgrounds("id2", 0).iter().all(|bg| *bg == Some(GREEN())));
+        assert!(backgrounds("id1", 0).iter().all(|bg| *bg == Some(WHITE())));
         assert!(
             backgrounds("id2", 5).iter().all(|bg| bg.is_none()),
             "off phase"
@@ -1117,9 +1478,15 @@ mod tests {
                 said(Role::Claude, "I changed the sound and it works now"),
             ],
         ));
+        app.context = Some(("id0".into(), 50_000));
+        app.usage = vec![("5h", u64::MAX / 2, 12.0), ("7d", u64::MAX / 2, 90.0)];
         app.key(KeyEvent::from(KeyCode::Down)); // id0
         let screen = render(&mut app, 140, 24);
         for expected in [
+            "25%",
+            "50k / 200k",
+            "5h 12%",
+            "7d 90%",
             "#bug #urgent",
             "fix the follow alert",
             "last 5 messages",
@@ -1204,7 +1571,7 @@ mod tests {
         use crate::app::Attention;
         // a time at which the flash is on
         let on = 1_000_000 * TICK_MS * FLASH_TICKS * 2;
-        assert_eq!(flash(Kind::Done, tick(on)), Some(GREEN));
+        assert_eq!(flash(Kind::Done, tick(on)), Some(GREEN()));
         let mut app = sample();
         press_down(&mut app, 2); // id1: the cursor is on the row that will flash
         app.attention.insert(
@@ -1218,12 +1585,12 @@ mod tests {
         let y = 1 + u16::try_from(app.index).unwrap();
         assert_eq!(
             background_at(&mut app, on, 30, y),
-            GREEN,
+            GREEN(),
             "the selected row"
         );
         // and the same row, flash off, is the selection colour
         let off = on + TICK_MS * FLASH_TICKS;
-        assert_eq!(background_at(&mut app, off, 30, y), SELECTION);
+        assert_eq!(background_at(&mut app, off, 30, y), SELECTION());
     }
 
     fn press_down(app: &mut App, times: usize) {

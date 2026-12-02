@@ -67,13 +67,20 @@ pub fn now_ms() -> u64 {
 }
 
 pub enum Msg {
+    /// A docked session drew something.
+    Redraw,
     Files(Vec<Session>),
     Cli(Result<Vec<Session>, String>),
-    Started(Result<String, String>),
+    Started {
+        group: Option<String>,
+        result: Result<String, String>,
+    },
     /// The last messages of one session's conversation.
     Preview {
         key: String,
         messages: Vec<Message>,
+        /// Tokens in the context at the session's last reply.
+        context: Option<u64>,
     },
     Removed {
         key: String,
@@ -343,6 +350,43 @@ pub fn recent_messages(path: &Path, count: usize) -> Vec<Message> {
     }
 }
 
+/// Tokens the session's context held at its last reply: the newest assistant entry's
+/// usage in the last 256 KiB of the conversation file.
+pub fn context_tokens(path: &Path) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    bytes.split(|b| *b == b'\n').rev().find_map(|line| {
+        let usage = &serde_json::from_slice::<serde_json::Value>(line).ok()?["message"]["usage"];
+        let sum: u64 = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ]
+        .iter()
+        .filter_map(|k| usage[k].as_u64())
+        .sum();
+        (sum > 0).then_some(sum)
+    })
+}
+
+/// Plan usage windows from `~/.claude/usage.json`, which the status line keeps current:
+/// `{window: [resets_at, used_percentage]}`. A window that already reset is dropped.
+pub fn plan_usage(now_secs: u64) -> Vec<(&'static str, u64, f64)> {
+    let text = fs::read_to_string(claude_dir().join("usage.json")).unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    [("five_hour", "5h"), ("seven_day", "7d")]
+        .into_iter()
+        .filter_map(|(key, name)| {
+            let (reset, used) = (json[key][0].as_u64()?, json[key][1].as_f64()?);
+            (reset > now_secs).then_some((name, reset, used))
+        })
+        .collect()
+}
+
 /// Which conversation to show.
 #[derive(Clone, PartialEq)]
 pub struct PreviewJob {
@@ -402,7 +446,13 @@ pub fn watch_preview(jobs: Receiver<Option<PreviewJob>>, tx: Sender<Msg>) {
                 _ => Vec::new(),
             };
             let key = job.key.clone();
-            if tx.send(Msg::Preview { key, messages }).is_err() {
+            let context = path.as_deref().and_then(context_tokens);
+            let msg = Msg::Preview {
+                key,
+                messages,
+                context,
+            };
+            if tx.send(msg).is_err() {
                 return;
             }
         }
@@ -448,6 +498,25 @@ mod tests {
             started,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn context_is_the_newest_usage_in_the_conversation() {
+        let path = std::env::temp_dir().join(format!("cpm-ctx-{}.jsonl", std::process::id()));
+        let line = |n: u64| {
+            format!(
+                r#"{{"message":{{"usage":{{"input_tokens":1,"cache_creation_input_tokens":{n},"cache_read_input_tokens":{n},"output_tokens":9}}}}}}"#
+            )
+        };
+        fs::write(
+            &path,
+            format!("{}\n{}\n{{\"type\":\"user\"}}\n", line(10), line(100)),
+        )
+        .unwrap();
+        assert_eq!(context_tokens(&path), Some(201));
+        fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        assert_eq!(context_tokens(&path), None);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

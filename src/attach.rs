@@ -13,8 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::crossterm::terminal;
+use std::sync::MutexGuard;
+use std::sync::mpsc::Sender;
+
+use crate::data::Msg;
 
 const CTRL_Z: u8 = 0x1a;
 const POLL: Duration = Duration::from_millis(100);
@@ -156,6 +161,211 @@ fn host(program: &str, args: &[&str]) -> io::Result<String> {
     Ok(format!("attach failed: {last}"))
 }
 
+/// A session shown inside the info pane instead of taking over the terminal. Same
+/// `claude attach` in a pseudo-terminal, but its screen is drawn by the dashboard and
+/// the keys reach it through `send`.
+pub struct Dock {
+    pub id: String,
+    screen: Arc<Mutex<vt100::Parser>>,
+    writer: Box<dyn Write + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    finished: Arc<AtomicBool>,
+    left: Arc<AtomicBool>,
+    size: (u16, u16),
+}
+
+impl Dock {
+    /// Starts `claude attach id` in a terminal of `size` (columns, rows). `redraw` is
+    /// told whenever the session drew something.
+    pub fn open(id: &str, size: (u16, u16), redraw: Sender<Msg>) -> io::Result<Dock> {
+        let (cols, rows) = size;
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io_err)?;
+        let mut command = CommandBuilder::new("claude");
+        command.args(["attach", id]);
+        let child = pair.slave.spawn_command(command).map_err(io_err)?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
+        let writer = pair.master.take_writer().map_err(io_err)?;
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
+        let (finished, left) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        {
+            let (screen, finished, left) = (screen.clone(), finished.clone(), left.clone());
+            thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                while let Ok(n @ 1..) = reader.read(&mut buf) {
+                    screen.lock().unwrap().process(&buf[..n]);
+                    if without(&buf[..n], LEAVE_ALT_SCREEN).len() != n {
+                        left.store(true, Ordering::Relaxed);
+                        finished.store(true, Ordering::Relaxed);
+                    }
+                    let _ = redraw.send(Msg::Redraw);
+                }
+                finished.store(true, Ordering::Relaxed);
+                let _ = redraw.send(Msg::Redraw);
+            });
+        }
+        Ok(Dock {
+            id: id.into(),
+            screen,
+            writer,
+            master: Some(pair.master),
+            child: Some(child),
+            finished,
+            left,
+            size,
+        })
+    }
+
+    pub fn screen(&self) -> MutexGuard<'_, vt100::Parser> {
+        self.screen.lock().unwrap()
+    }
+
+    pub fn resize(&mut self, size: (u16, u16)) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        if let Some(master) = &self.master {
+            let _ = master.resize(PtySize {
+                rows: size.1,
+                cols: size.0,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        self.screen().set_size(size.1, size.0);
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
+    }
+
+    /// Why a finished session ended: empty when it said goodbye, else its last line.
+    pub fn failure(&self) -> String {
+        if self.left.load(Ordering::Relaxed) {
+            return String::new();
+        }
+        format!("attach failed: {}", last_line(self.screen().screen()))
+    }
+
+    /// Passes a key to the session. False means "leave": ← on an empty prompt, or
+    /// Ctrl+Z, hands the keys back to the dashboard and the session stays shown.
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let plain_left = key.code == KeyCode::Left && key.modifiers.is_empty();
+        if (ctrl && key.code == KeyCode::Char('z'))
+            || (plain_left && prompt_is_empty(&self.screen()))
+        {
+            return false;
+        }
+        let bytes = encode(key);
+        self.send(&bytes);
+        true
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.send(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        if self
+            .writer
+            .write_all(bytes)
+            .and_then(|()| self.writer.flush())
+            .is_err()
+        {
+            self.finished.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Dock {
+    fn drop(&mut self) {
+        if !self.finished() {
+            let _ = self.writer.write_all(&[CTRL_Z]); // a clean detach
+        }
+        // the terminal's master side must outlive the child's own shutdown
+        if let (Some(mut child), Some(master)) = (self.child.take(), self.master.take()) {
+            thread::spawn(move || {
+                let _ = child.wait();
+                drop(master);
+            });
+        }
+    }
+}
+
+/// The bytes a terminal would send for `key`.
+fn encode(key: KeyEvent) -> Vec<u8> {
+    let m = key.modifiers;
+    let (ctrl, alt, shift) = (
+        m.contains(KeyModifiers::CONTROL),
+        m.contains(KeyModifiers::ALT),
+        m.contains(KeyModifiers::SHIFT),
+    );
+    // xterm modifier parameter: 1 + shift + 2 alt + 4 ctrl
+    let param = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let csi = |end: char| match param {
+        1 => format!("\x1b[{end}"),
+        _ => format!("\x1b[1;{param}{end}"),
+    };
+    let tilde = |n: u8| match param {
+        1 => format!("\x1b[{n}~"),
+        _ => format!("\x1b[{n};{param}~"),
+    };
+    let text = match key.code {
+        KeyCode::Char(c) if ctrl && c.is_ascii() => {
+            let byte = match c {
+                ' ' | '@' => 0,
+                '?' => 0x7f,
+                c => (c.to_ascii_lowercase() as u8) & 0x1f,
+            };
+            return [&[0x1b][..alt as usize], &[byte]].concat();
+        }
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "\r".into(),
+        KeyCode::Tab => "\t".into(),
+        KeyCode::BackTab => "\x1b[Z".into(),
+        KeyCode::Backspace => "\x7f".into(),
+        KeyCode::Esc => "\x1b".into(),
+        KeyCode::Up => csi('A'),
+        KeyCode::Down => csi('B'),
+        KeyCode::Right => csi('C'),
+        KeyCode::Left => csi('D'),
+        KeyCode::Home => csi('H'),
+        KeyCode::End => csi('F'),
+        KeyCode::Insert => tilde(2),
+        KeyCode::Delete => tilde(3),
+        KeyCode::PageUp => tilde(5),
+        KeyCode::PageDown => tilde(6),
+        _ => return Vec::new(),
+    };
+    // Alt+key is ESC then the key; for the sequences above the parameter says it
+    let plain = matches!(
+        key.code,
+        KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Esc
+    );
+    if alt && plain {
+        format!("\x1b{text}").into_bytes()
+    } else {
+        text.into_bytes()
+    }
+}
+
 /// `bytes` without any copy of `pattern`.
 fn without(bytes: &[u8], pattern: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -233,6 +443,20 @@ mod tests {
         let mut parser = vt100::Parser::new(10, 60, 0);
         parser.process(text.replace('\n', "\r\n").as_bytes());
         parser
+    }
+
+    #[test]
+    fn keys_become_what_a_terminal_sends() {
+        let key = |code, mods| encode(KeyEvent::new(code, mods));
+        let none = KeyModifiers::NONE;
+        assert_eq!(key(KeyCode::Char('é'), none), "é".as_bytes());
+        assert_eq!(key(KeyCode::Char('c'), KeyModifiers::CONTROL), [3]);
+        assert_eq!(key(KeyCode::Char('b'), KeyModifiers::ALT), b"\x1bb");
+        assert_eq!(key(KeyCode::Enter, none), b"\r");
+        assert_eq!(key(KeyCode::Up, none), b"\x1b[A");
+        assert_eq!(key(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(key(KeyCode::Delete, none), b"\x1b[3~");
+        assert!(key(KeyCode::F(5), none).is_empty());
     }
 
     #[test]

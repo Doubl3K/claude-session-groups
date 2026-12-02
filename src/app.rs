@@ -12,7 +12,12 @@ use crate::data::{self, Message, Msg, Session};
 pub const UNGROUPED: &str = "Ungrouped";
 
 pub struct Row {
+    /// The full path, "parent/child".
     pub group: String,
+    /// How many groups it sits in.
+    pub depth: usize,
+    /// What the header shows: the last part of the path.
+    pub label: String,
     /// `None` is the group's header row.
     pub session: Option<Session>,
     /// Header rows only: how many sessions are in each state, in a fixed order.
@@ -33,6 +38,8 @@ pub enum Prompt {
     StartDir,
     Task {
         dir: String,
+        /// Where the new session is filed; `None` leaves it in Ungrouped.
+        group: Option<String>,
     },
     Move {
         key: String,
@@ -45,6 +52,9 @@ pub enum Prompt {
     },
     Describe {
         key: String,
+    },
+    DescribeGroup {
+        group: String,
     },
     /// Waits for `y`; any other key cancels.
     Remove {
@@ -67,6 +77,7 @@ pub enum Effect {
     Start {
         dir: String,
         task: String,
+        group: Option<String>,
     },
     Remove {
         id: String,
@@ -116,6 +127,12 @@ pub const ATTENTION_MS: u64 = 5000;
 /// Toasts on screen at once; older ones wait their turn.
 pub const TOASTS_SHOWN: usize = 3;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tab {
+    General,
+    Themes,
+}
+
 pub struct App {
     config_path: PathBuf,
     pub config: Config,
@@ -131,17 +148,28 @@ pub struct App {
     pub ring: bool,
     /// The last messages of one session, as the preview worker last reported them.
     pub preview: Option<(String, Vec<Message>)>,
+    /// Context tokens of the previewed session, by key.
+    pub context: Option<(String, u64)>,
+    /// Plan usage windows: name, reset time in unix seconds, percent used.
+    pub usage: Vec<(&'static str, u64, f64)>,
     pub listed: bool,
     pub error: String,
     pub message: String,
     pub input: Option<Input>,
     /// The key list is open; any key closes it.
     pub help: bool,
+    /// The settings popup is open on this tab.
+    pub settings: Option<Tab>,
+    /// Highlighted line of the open tab.
+    pub setting: usize,
     /// The archive is shown instead of the main list.
     pub archive: bool,
     /// Selected row, remembered by identity so it survives reordering.
     cursor: Option<(String, Option<String>)>,
     pub index: usize,
+    /// The session opened inside the info pane, and whether the keys go to it.
+    pub dock: Option<crate::attach::Dock>,
+    pub dock_focus: bool,
 }
 
 impl App {
@@ -157,19 +185,26 @@ impl App {
             attention: HashMap::new(),
             ring: false,
             preview: None,
+            context: None,
+            usage: data::plan_usage(data::now_ms() / 1000),
             listed: false,
             error: String::new(),
             message: String::new(),
             input: None,
             help: false,
+            settings: None,
+            setting: 0,
             archive: false,
             cursor: None,
             index: 0,
+            dock: None,
+            dock_focus: false,
         }
     }
 
     pub fn receive(&mut self, msg: Msg) {
         match msg {
+            Msg::Redraw => {}
             Msg::Files(files) => {
                 let now: HashSet<&str> = files.iter().map(|s| s.key.as_str()).collect();
                 let gone = self.files.iter().filter(|s| !now.contains(s.key.as_str()));
@@ -178,20 +213,36 @@ impl App {
                 self.track();
             }
             Msg::Cli(Ok(cli)) => {
+                self.usage = data::plan_usage(data::now_ms() / 1000);
                 self.cli = cli;
                 self.listed = true;
                 self.error.clear();
                 self.track();
             }
             Msg::Cli(Err(e)) => self.error = format!("cannot list sessions: {e}"),
-            Msg::Started(result) => match result {
+            Msg::Started { group, result } => match result {
                 Ok(line) => {
+                    // the line is "backgrounded · <id>"; the id is the session's key
+                    let id = line.split(' ').nth(2).map(String::from);
                     self.message = line;
-                    self.change(|c| config::set(&mut c.collapsed, UNGROUPED, false));
+                    let group = group.unwrap_or_else(|| UNGROUPED.into());
+                    self.change(|c| {
+                        if let Some(id) = id.filter(|_| group != UNGROUPED) {
+                            c.assign.insert(id, group.clone());
+                        }
+                        config::set(&mut c.collapsed, &group, false);
+                    });
                 }
                 Err(e) => self.message = format!("start failed: {e}"),
             },
-            Msg::Preview { key, messages } => self.preview = Some((key, messages)),
+            Msg::Preview {
+                key,
+                messages,
+                context,
+            } => {
+                self.context = context.map(|c| (key.clone(), c));
+                self.preview = Some((key, messages));
+            }
             Msg::Removed { key, name, result } => match result {
                 Ok(()) => {
                     self.message = format!("Removed {name}. Its conversation is kept.");
@@ -212,7 +263,17 @@ impl App {
     }
 
     fn archived(&self, key: &str) -> bool {
-        self.config.archived.iter().any(|g| g == self.group_of(key))
+        archived_in(&self.config.archived, self.group_of(key))
+    }
+
+    /// What Tab would put in the prompt for the group name typed so far.
+    pub fn suggestion(&self) -> Option<String> {
+        let input = self.input.as_ref()?;
+        match input.prompt {
+            Prompt::NewGroup => suggest(&input.text, &self.config.groups, false),
+            Prompt::Move { .. } => suggest(&input.text, &self.config.groups, true),
+            _ => None,
+        }
     }
 
     /// Every session, under the names this dashboard gives them.
@@ -308,33 +369,51 @@ impl App {
         // the archive shows the archived groups; the main list shows the rest
         let ungrouped = buckets
             .contains_key(UNGROUPED)
-            .then(|| UNGROUPED.to_string())
+            .then(|| (UNGROUPED.to_string(), 0, UNGROUPED.to_string()))
             .filter(|_| !self.archive);
-        let order: Vec<String> = self
+        let shown: Vec<String> = self
             .config
             .groups
             .iter()
-            .filter(|g| self.config.archived.contains(g) == self.archive)
+            .filter(|g| archived_in(&self.config.archived, g) == self.archive)
             .cloned()
-            .chain(ungrouped)
             .collect();
+        let order: Vec<_> = tree(&shown).into_iter().chain(ungrouped).collect();
 
         let mut rows = Vec::new();
-        for group in order {
-            let mut members = buckets.remove(&group).unwrap_or_default();
-            members.sort_by(|a, b| (&b.created, b.started).cmp(&(&a.created, a.started)));
+        for (group, depth, label) in order {
+            // a group inside a folded one is out of sight
+            if self
+                .config
+                .collapsed
+                .iter()
+                .any(|c| *c != group && under(&group, c))
+            {
+                continue;
+            }
+            // a header counts everything inside it, so a folded group is not "empty"
             let mut counts = BTreeMap::new();
-            for s in &members {
+            for s in buckets
+                .iter()
+                .filter(|(g, _)| under(g, &group))
+                .flat_map(|(_, v)| v)
+            {
                 *counts.entry(s.state.clone()).or_insert(0) += 1;
             }
+            let mut members = buckets.remove(&group).unwrap_or_default();
+            members.sort_by(|a, b| (&b.created, b.started).cmp(&(&a.created, a.started)));
             rows.push(Row {
                 group: group.clone(),
+                depth,
+                label,
                 session: None,
                 states: counts.into_iter().collect(),
             });
             if !self.config.collapsed.contains(&group) {
                 rows.extend(members.into_iter().map(|s| Row {
                     group: group.clone(),
+                    depth,
+                    label: String::new(),
                     session: Some(s),
                     states: Vec::new(),
                 }));
@@ -359,6 +438,10 @@ impl App {
         if std::mem::take(&mut self.help) {
             return Effect::None;
         }
+        if let Some(tab) = self.settings {
+            self.settings_key(tab, key.code);
+            return Effect::None;
+        }
         self.message.clear();
         let rows = self.rows();
         let row = rows.get(self.index);
@@ -380,6 +463,7 @@ impl App {
                 self.change(|c| c.hidden.clear());
             }
             KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('.') => self.open_settings(Tab::General),
             KeyCode::Char('q') => return Effect::Quit,
             KeyCode::Down | KeyCode::Char('j') => self.select(&rows, self.index + 1),
             KeyCode::Up | KeyCode::Char('k') => self.select(&rows, self.index.saturating_sub(1)),
@@ -411,7 +495,7 @@ impl App {
                 None => {}
             },
             // a new group or session would appear in the main list, out of sight from here
-            KeyCode::Char('n' | 'c') if self.archive => {
+            KeyCode::Char('n' | 'c' | 'i') if self.archive => {
                 self.message = "This is the archive. Shift+A goes back to the main list.".into();
             }
             KeyCode::Char('A') => {
@@ -434,13 +518,31 @@ impl App {
                     } else {
                         format!("Restored {group} to the main list.")
                     };
-                    self.change(|c| config::set(&mut c.archived, group, to_archive));
+                    self.change(|c| {
+                        if to_archive {
+                            config::set(&mut c.archived, group, true);
+                        } else {
+                            // a group in an archived one comes back with all of it
+                            c.archived.retain(|a| !under(group, a));
+                        }
+                    });
                 }
                 None => {}
             },
             KeyCode::Char('n') => {
                 self.input = Some(Input {
                     prompt: Prompt::NewGroup,
+                    text: String::new(),
+                });
+            }
+            // straight to the task: the session starts where the cursor is, in its group
+            KeyCode::Char('i') => {
+                let dir = row
+                    .and_then(|r| r.session.as_ref())
+                    .map_or_else(|| norm("."), |s| s.cwd.clone());
+                let group = row.map(|r| r.group.clone()).filter(|g| g != UNGROUPED);
+                self.input = Some(Input {
+                    prompt: Prompt::Task { dir, group },
                     text: String::new(),
                 });
             }
@@ -464,6 +566,14 @@ impl App {
                 }
                 _ => self.message = "Select a session to move.".into(),
             },
+            KeyCode::Char('e') if matches!(row, Some(Row { session: None, .. })) => {
+                let group = row.map(|r| r.group.clone()).unwrap_or_default();
+                let text = self.config.group_notes.get(&group).cloned();
+                self.input = Some(Input {
+                    prompt: Prompt::DescribeGroup { group },
+                    text: text.unwrap_or_default(),
+                });
+            }
             KeyCode::Char(c @ ('r' | 't' | 'e' | 'd')) => match row {
                 Some(Row {
                     session: Some(s), ..
@@ -511,10 +621,15 @@ impl App {
                         let Some(i) = cfg.groups.iter().position(|g| g == group) else {
                             return;
                         };
-                        // the neighbours that are on screen: groups of the other list
-                        // sit in between, out of sight, and must not eat a key press
+                        // the neighbours that are on screen and in the same parent: other
+                        // groups sit in between, and must not eat a key press
+                        let parent = |g: &str| g.rsplit_once('/').map(|(p, _)| p.to_string());
                         let shown: Vec<usize> = (0..cfg.groups.len())
-                            .filter(|&j| cfg.archived.contains(&cfg.groups[j]) == archive)
+                            .filter(|&j| {
+                                let g = &cfg.groups[j];
+                                parent(g) == parent(&cfg.groups[i])
+                                    && archived_in(&cfg.archived, g) == archive
+                            })
                             .collect();
                         let Some(at) = shown.iter().position(|&j| j == i) else {
                             return;
@@ -538,11 +653,13 @@ impl App {
                     session: None,
                     ..
                 }) if group != UNGROUPED => {
+                    // the groups inside go too; their sessions fall back to Ungrouped
                     self.change(|c| {
-                        c.groups.retain(|g| g != group);
-                        c.assign.retain(|_, g| g != group);
-                        config::set(&mut c.collapsed, group, false);
-                        config::set(&mut c.archived, group, false);
+                        c.groups.retain(|g| !under(g, group));
+                        c.assign.retain(|_, g| !under(g, group));
+                        c.group_notes.retain(|g, _| !under(g, group));
+                        c.collapsed.retain(|g| !under(g, group));
+                        c.archived.retain(|g| !under(g, group));
                     });
                 }
                 _ => self.message = "x deletes the selected group; its sessions stay.".into(),
@@ -551,6 +668,10 @@ impl App {
                 self.message = format!("Notifications {}.", on_off(!self.config.notify));
                 self.change(|c| c.notify = !c.notify);
             }
+            KeyCode::Char('p') => {
+                self.message = format!("Docked sessions {}.", on_off(!self.config.dock));
+                self.change(|c| c.dock = !c.dock);
+            }
             KeyCode::Char('S') => {
                 self.message = format!("Sound {}.", on_off(!self.config.sound));
                 self.change(|c| c.sound = !c.sound);
@@ -558,6 +679,42 @@ impl App {
             _ => {}
         }
         Effect::None
+    }
+
+    fn open_settings(&mut self, tab: Tab) {
+        self.settings = Some(tab);
+        self.setting = match tab {
+            Tab::General => 0,
+            Tab::Themes => crate::ui::THEMES
+                .iter()
+                .position(|t| t.0 == self.config.theme)
+                .unwrap_or(0),
+        };
+    }
+
+    fn settings_key(&mut self, tab: Tab, code: KeyCode) {
+        let len = match tab {
+            Tab::General => 3,
+            Tab::Themes => crate::ui::THEMES.len(),
+        };
+        match code {
+            KeyCode::Esc | KeyCode::Char('q' | '.') => self.settings = None,
+            KeyCode::Char('g') => self.open_settings(Tab::General),
+            KeyCode::Char('t') => self.open_settings(Tab::Themes),
+            KeyCode::Tab | KeyCode::BackTab => self.open_settings(match tab {
+                Tab::General => Tab::Themes,
+                Tab::Themes => Tab::General,
+            }),
+            KeyCode::Down | KeyCode::Char('j') => self.setting = (self.setting + 1).min(len - 1),
+            KeyCode::Up | KeyCode::Char('k') => self.setting = self.setting.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') => match (tab, self.setting) {
+                (Tab::General, 0) => self.change(|c| c.notify = !c.notify),
+                (Tab::General, 1) => self.change(|c| c.sound = !c.sound),
+                (Tab::General, _) => self.change(|c| c.dock = !c.dock),
+                (Tab::Themes, i) => self.change(|c| c.theme = crate::ui::THEMES[i].0.into()),
+            },
+            _ => {}
+        }
     }
 
     /// Pasted text only ever goes into a prompt, so it cannot trigger commands.
@@ -594,8 +751,11 @@ impl App {
             KeyCode::Char('u') if ctrl => input.text.clear(),
             KeyCode::Tab => match input.prompt {
                 Prompt::StartDir => input.text = complete_dir(&input.text),
-                Prompt::Move { .. } => {
-                    input.text = complete_group(&input.text, &self.config.groups)
+                Prompt::NewGroup | Prompt::Move { .. } => {
+                    let with_ungrouped = matches!(input.prompt, Prompt::Move { .. });
+                    if let Some(s) = suggest(&input.text, &self.config.groups, with_ungrouped) {
+                        input.text = s;
+                    }
                 }
                 _ => {}
             },
@@ -635,38 +795,50 @@ impl App {
                 });
                 return Effect::None;
             }
+            Prompt::DescribeGroup { group } => {
+                self.change(|c| match text {
+                    "" => drop(c.group_notes.remove(&group)),
+                    _ => drop(c.group_notes.insert(group.clone(), cap(text, NOTE_CHARS))),
+                });
+                return Effect::None;
+            }
             other => other,
         };
         if text.is_empty() {
             return Effect::None;
         }
         match prompt {
-            Prompt::Task { dir } => {
+            Prompt::Task { dir, group } => {
                 self.message = "Starting…".into();
                 return Effect::Start {
                     dir,
                     task: text.into(),
+                    group,
                 };
             }
             Prompt::NewGroup => {
-                if text == UNGROUPED || self.config.groups.iter().any(|g| g == text) {
-                    self.message = format!("{text} already exists.");
+                let group = clean_group(text);
+                if group.is_empty() {
+                    return Effect::None;
+                }
+                if group == UNGROUPED || self.config.groups.contains(&group) {
+                    self.message = format!("{group} already exists.");
                 } else {
-                    self.change(|c| c.groups.push(text.to_string()));
-                    self.cursor = Some((text.to_string(), None));
+                    self.change(|c| add_group(c, &group));
+                    self.cursor = Some((group, None));
                 }
             }
             Prompt::Move { key } => {
-                let group = text.to_string();
+                let group = clean_group(text);
+                if group.is_empty() {
+                    return Effect::None;
+                }
                 self.change(|c| {
                     if group == UNGROUPED {
                         c.assign.remove(&key);
                     } else {
-                        if !c.groups.contains(&group) {
-                            c.groups.push(group.clone());
-                        }
+                        add_group(c, &group);
                         c.assign.insert(key.clone(), group.clone());
-                        config::set(&mut c.collapsed, &group, false);
                     }
                 });
                 self.cursor = Some((group, Some(key)));
@@ -675,7 +847,7 @@ impl App {
                 let dir = norm(text);
                 if Path::new(&dir).is_dir() {
                     self.input = Some(Input {
-                        prompt: Prompt::Task { dir },
+                        prompt: Prompt::Task { dir, group: None },
                         text: String::new(),
                     });
                 } else {
@@ -686,7 +858,8 @@ impl App {
             Prompt::Remove { .. }
             | Prompt::Rename { .. }
             | Prompt::Tags { .. }
-            | Prompt::Describe { .. } => {}
+            | Prompt::Describe { .. }
+            | Prompt::DescribeGroup { .. } => {}
         }
         Effect::None
     }
@@ -742,28 +915,126 @@ fn forget(config: &mut Config, key: &str) {
     config::set(&mut config.hidden, key, false);
 }
 
-fn on_off(on: bool) -> &'static str {
+pub fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-/// Tab completion for group names: extends `text` as far as all matches agree.
-fn complete_group(text: &str, groups: &[String]) -> String {
-    let mut names = groups
+/// `group` is `root` or inside it.
+fn under(group: &str, root: &str) -> bool {
+    group == root
+        || group
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The group, or a group around it, is archived.
+fn archived_in(archived: &[String], group: &str) -> bool {
+    archived.iter().any(|a| under(group, a))
+}
+
+/// "a / b//c" becomes "a/b/c".
+fn clean_group(text: &str) -> String {
+    let parts: Vec<&str> = text
+        .split('/')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts.join("/")
+}
+
+/// Adds the group and every group around it that is missing.
+fn add_group(config: &mut Config, group: &str) {
+    let mut path = String::new();
+    for part in group.split('/') {
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(part);
+        if !config.groups.contains(&path) {
+            config.groups.push(path.clone());
+        }
+        config.collapsed.retain(|c| *c != path); // so the new group is in sight
+    }
+}
+
+/// The groups as a tree in display order: each one with its depth and the name shown.
+/// A group whose parent is missing is listed at the top under its full path.
+fn tree(groups: &[String]) -> Vec<(String, usize, String)> {
+    fn parent(g: &str) -> Option<&str> {
+        g.rsplit_once('/').map(|(p, _)| p)
+    }
+    fn walk(
+        g: &str,
+        depth: usize,
+        label: &str,
+        groups: &[String],
+        out: &mut Vec<(String, usize, String)>,
+    ) {
+        out.push((g.into(), depth, label.into()));
+        for child in groups.iter().filter(|c| parent(c) == Some(g)) {
+            let name = child.rsplit('/').next().unwrap_or(child);
+            walk(child, depth + 1, name, groups, out);
+        }
+    }
+    let mut out = Vec::new();
+    for g in groups
         .iter()
-        .map(String::as_str)
-        .chain([UNGROUPED])
-        .filter(|g| g.starts_with(text));
-    let Some(first) = names.next() else {
-        return text.into();
-    };
-    names.fold(first.to_string(), |common, name| {
-        common
-            .chars()
-            .zip(name.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a)
-            .collect()
-    })
+        .filter(|g| parent(g).is_none_or(|p| !groups.iter().any(|x| x == p)))
+    {
+        walk(g, 0, g, groups, &mut out);
+    }
+    out
+}
+
+/// Edit distance between two strings.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != *cb))
+                .min(above + 1)
+                .min(row[j] + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+/// The whole text with its last part (after the last `/`) completed to the best
+/// group of that level: a name that starts with it, else the closest by edit
+/// distance. `None` when nothing is close or it is already complete.
+fn suggest(text: &str, groups: &[String], with_ungrouped: bool) -> Option<String> {
+    let (parent, part) = text.rsplit_once('/').unwrap_or(("", text));
+    if part.is_empty() {
+        return None;
+    }
+    let level = groups.iter().filter_map(|g| match g.rsplit_once('/') {
+        Some((p, name)) if p == parent => Some(name),
+        None if parent.is_empty() && !text.contains('/') => Some(g.as_str()),
+        _ => None,
+    });
+    let ungrouped = (with_ungrouped && !text.contains('/')).then_some(UNGROUPED);
+    let typed = part.to_lowercase();
+    let len = typed.chars().count();
+    let (_, name) = level
+        .chain(ungrouped)
+        .filter(|name| *name != part)
+        .filter_map(|name| {
+            let lower = name.to_lowercase();
+            if lower.starts_with(&typed) {
+                return Some((0, name));
+            }
+            // a typo is judged on the same number of letters, so "exstin" fits "existingGroup"
+            let start: String = lower.chars().take(len).collect();
+            let d = distance(&typed, &lower).min(distance(&typed, &start));
+            (len >= 3 && d <= len / 3).then_some((d, name))
+        })
+        .min_by_key(|(d, _)| *d)?;
+    Some(format!("{}{name}", &text[..text.len() - part.len()]))
 }
 
 #[cfg(test)]
@@ -838,7 +1109,8 @@ mod tests {
             press(&mut app, KeyCode::Enter),
             Effect::Start {
                 dir: dir.to_string_lossy().into_owned(),
-                task: "fix the bug".into()
+                task: "fix the bug".into(),
+                group: None,
             }
         );
 
@@ -847,6 +1119,34 @@ mod tests {
         app.receive(Msg::Cli(Ok(stale)));
         app.receive(Msg::Files(Vec::new()));
         assert!(layout(&mut app).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quick_session_joins_focused_group() {
+        let (mut app, dir) = app("quick", vec![session("a", "done")]);
+        press(&mut app, KeyCode::Down); // a
+        move_to(&mut app, "Work");
+        press(&mut app, KeyCode::Up); // Work header
+        chr(&mut app, 'i');
+        app.paste("do it");
+        let effect = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            effect,
+            Effect::Start {
+                dir: norm("."),
+                task: "do it".into(),
+                group: Some("Work".into())
+            }
+        );
+        app.receive(Msg::Started {
+            group: Some("Work".into()),
+            result: Ok("backgrounded · new1 extra".into()),
+        });
+        assert_eq!(
+            app.config.assign.get("new1").map(String::as_str),
+            Some("Work")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -913,6 +1213,22 @@ mod tests {
                 ..
             })
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_toggle_and_pick_a_theme() {
+        let (mut app, dir) = app("settings", vec![session("a", "done")]);
+        chr(&mut app, '.');
+        assert_eq!(app.settings, Some(Tab::General));
+        chr(&mut app, ' '); // first line: alerts
+        assert!(!app.config.notify);
+        chr(&mut app, 't');
+        chr(&mut app, 'j');
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.config.theme, "gruvbox");
+        chr(&mut app, '.');
+        assert_eq!(app.settings, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1243,12 +1559,76 @@ mod tests {
     }
 
     #[test]
-    fn move_prompt_completes_group_names() {
-        let groups = ["Work".to_string(), "Writing".to_string()];
-        assert_eq!(complete_group("W", &groups), "W");
-        assert_eq!(complete_group("Wo", &groups), "Work");
-        assert_eq!(complete_group("U", &groups), UNGROUPED);
-        assert_eq!(complete_group("zz", &groups), "zz");
+    fn suggests_group_names() {
+        let groups = [
+            "Work".to_string(),
+            "Work/Taxes".to_string(),
+            "Writing".to_string(),
+        ];
+        assert_eq!(suggest("Wo", &groups, false).as_deref(), Some("Work"));
+        assert_eq!(suggest("wo", &groups, false).as_deref(), Some("Work"));
+        assert_eq!(suggest("Work", &groups, false), None, "already complete");
+        assert_eq!(
+            suggest("Work/Ta", &groups, false).as_deref(),
+            Some("Work/Taxes")
+        );
+        assert_eq!(suggest("Wrtng", &groups, false), None, "too far off");
+        assert_eq!(
+            suggest("Wrting", &groups, false).as_deref(),
+            Some("Writing")
+        );
+        assert_eq!(suggest("Un", &groups, true).as_deref(), Some(UNGROUPED));
+        assert_eq!(suggest("Un", &groups, false), None);
+        assert_eq!(suggest("zz", &groups, true), None);
+    }
+
+    #[test]
+    fn groups_nest_describe_and_delete_together() {
+        let (mut app, dir) = app("nest", vec![session("a", "done"), session("b", "done")]);
+        press(&mut app, KeyCode::Down); // a
+        move_to(&mut app, "Work/Taxes");
+        assert_eq!(
+            layout(&mut app),
+            ["[Work]", "[Work/Taxes]", "a", "[Ungrouped]", "b"]
+        );
+        let rows = app.rows();
+        assert_eq!((rows[1].depth, rows[1].label.as_str()), (1, "Taxes"));
+        assert_eq!(app.config.groups, ["Work", "Work/Taxes"]);
+
+        // folding the parent hides the child and still counts its session
+        press(&mut app, KeyCode::Up); // Work/Taxes
+        press(&mut app, KeyCode::Up); // Work
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(layout(&mut app), ["[Work]", "[Ungrouped]", "b"]);
+        assert_eq!(app.rows()[0].states, [("done".to_string(), 1)]);
+        press(&mut app, KeyCode::Enter);
+
+        // describe a group
+        chr(&mut app, 'e');
+        app.paste("money stuff");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.config.group_notes.get("Work").map(String::as_str),
+            Some("money stuff")
+        );
+
+        // Tab takes the suggestion while a new group is typed
+        chr(&mut app, 'n');
+        app.paste("wo");
+        assert_eq!(app.suggestion().as_deref(), Some("Work"));
+        press(&mut app, KeyCode::Tab);
+        app.paste("/Home");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.config.groups, ["Work", "Work/Taxes", "Work/Home"]);
+
+        // deleting the parent takes the groups inside along
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        chr(&mut app, 'x');
+        assert!(app.config.groups.is_empty() && app.config.group_notes.is_empty());
+        assert_eq!(layout(&mut app), ["[Ungrouped]", "a", "b"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

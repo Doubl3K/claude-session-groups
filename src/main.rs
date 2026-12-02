@@ -23,10 +23,12 @@ use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal;
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
 use app::{App, Effect};
+use attach::Dock;
 use data::{Msg, PreviewJob};
 
 fn main() -> ExitCode {
@@ -74,6 +76,7 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
         if std::mem::take(&mut app.ring) {
             notify::chime();
         }
+        dirty |= settle_dock(&mut app);
         let now = data::now_ms();
         dirty |= app.expire(now);
         // Pac-Man, flashing rows and toasts move on a timer, but only while they exist.
@@ -117,6 +120,18 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             continue;
         }
         dirty = true;
+        if app.dock_focus {
+            if let Some(dock) = &mut app.dock {
+                match &event {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        app.dock_focus = dock.key(*key);
+                    }
+                    Event::Paste(text) => dock.paste(text),
+                    _ => {}
+                }
+            }
+            continue;
+        }
         let effect = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
             Event::Paste(text) => {
@@ -134,7 +149,22 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
         match effect {
             Effect::None => {}
             Effect::Quit => return Ok(()),
-            Effect::Attach(id) => app.message = attach(terminal, &id)?,
+            Effect::Attach(id) => {
+                let size = terminal::size()?;
+                match ui::dock_size(size).filter(|_| app.config.dock) {
+                    Some(_) if app.dock.as_ref().is_some_and(|d| d.id == id) => {
+                        app.dock_focus = true;
+                    }
+                    Some(size) => match Dock::open(&id, size, tx.clone()) {
+                        Ok(dock) => {
+                            app.dock = Some(dock);
+                            app.dock_focus = true;
+                        }
+                        Err(e) => app.message = format!("attach failed: {e}"),
+                    },
+                    None => app.message = attach(terminal, &id)?,
+                }
+            }
             Effect::Remove { id, key, name } => {
                 let tx = tx.clone();
                 thread::spawn(move || {
@@ -142,14 +172,46 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                     let _ = tx.send(Msg::Removed { key, name, result });
                 });
             }
-            Effect::Start { dir, task } => {
+            Effect::Start { dir, task, group } => {
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    let _ = tx.send(Msg::Started(data::start(&dir, &task)));
+                    let result = data::start(&dir, &task);
+                    let _ = tx.send(Msg::Started { group, result });
                 });
             }
         }
     }
+}
+
+/// Keeps the docked session in step with the dashboard: closed when it ended, when the
+/// cursor moved to another row or the terminal got too narrow, resized with the pane.
+/// True when something changed on screen.
+fn settle_dock(app: &mut App) -> bool {
+    if app.dock.is_none() {
+        return false;
+    }
+    let size = terminal::size().ok().and_then(ui::dock_size);
+    let rows = app.rows();
+    let cursor_id = rows
+        .get(app.index)
+        .and_then(|r| r.session.as_ref())
+        .and_then(|s| s.id.clone());
+    let Some(dock) = &mut app.dock else {
+        return false;
+    };
+    let on_it = cursor_id.as_deref() == Some(dock.id.as_str());
+    if dock.finished() {
+        app.message = dock.failure();
+    } else if let Some(size) = size
+        && (on_it || app.dock_focus)
+    {
+        let before = dock.size();
+        dock.resize(size);
+        return before != size;
+    }
+    app.dock = None;
+    app.dock_focus = false;
+    true
 }
 
 /// Hands the terminal to the session and takes it back afterwards. Raw mode and the

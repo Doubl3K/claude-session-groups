@@ -24,26 +24,33 @@ only match sessions that exist on both.
 | ↑ ↓ / j k | Move |
 | Enter / Space | Fold or unfold a group, or open a session |
 | → | Open a session, or unfold a group (it never folds one) |
-| n | New empty group (just a name, no directory) |
+| n | New empty group. `a/b` makes b a subgroup of a (missing parents are created). Tab takes the grey suggestion: a name that starts with what you typed, else the closest one by edit distance |
 | m | Move the session into a group (new names create the group, Tab completes, `Ungrouped` clears it) |
 | J / K | Move the selected group header down / up |
-| x | Delete the selected group; its sessions go back to Ungrouped |
+| x | Delete the selected group and the groups inside it; their sessions go back to Ungrouped |
 | a | Archive the selected group (in the archive: restore it) |
 | A (Shift+A) | Show the archive, or go back to the main list (Esc also goes back) |
 | Ctrl+H (or Backspace) | Hide the session |
 | H | Show all hidden sessions again |
 | r | Rename the session (shown only here; Claude keeps its own name; empty text undoes it) |
 | t | Set tags, e.g. `bug, twitch` (empty text clears them) |
-| e | Write a one-line description (empty text clears it) |
+| e | Write a one-line description of the session, or of the group when on a group header (empty text clears it) |
 | d | Remove the session: asks first, then runs `claude rm` (its conversation is kept) |
+| p | Open sessions inside the info pane (right side, 100+ columns) instead of full screen; a narrower terminal still opens them full screen |
 | N / S | Toggle the alerts (toast and blinking row) / the sound |
 | c | Start a background session in a directory you pick (Tab completes the path) |
+| i | Type a task and start a session in the focused group (in the focused session's directory); with no group focused it goes to Ungrouped |
 | ? | Show this key list inside the app |
 | q / Ctrl+C | Quit |
 
 Inside an opened session, **←** on an empty prompt (or **Ctrl+Z**) returns to this
 dashboard instead of Claude's own agent view. With text in the prompt, ← still moves
 the cursor. Opening a stopped session starts it again.
+
+With **p** on, Enter or → shows the session live in the info pane and the keys go to it
+(the pane border turns blue). ← on an empty prompt or Ctrl+Z gives the keys back to the
+list while the session stays in the pane; Enter or → focuses it again. Moving the cursor
+to another row closes it. The mouse is not passed on to a docked session.
 
 A green tick in the left gutter means the session is warm: working, or used within the
 last five minutes, so Claude's prompt cache still holds its context. States are the
@@ -107,7 +114,8 @@ another one alerts when you return.
   "notes": { "96444a10": "Check the follow alert on stream" },
   "collapsed": [],
   "notify": true,
-  "sound": true
+  "sound": true,
+  "dock": false
 }
 ```
 
