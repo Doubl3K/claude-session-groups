@@ -142,10 +142,11 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                     let _ = tx.send(Msg::Removed { key, name, result });
                 });
             }
-            Effect::Start { dir, task } => {
+            Effect::Start { dir, task, group } => {
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    let _ = tx.send(Msg::Started(data::start(&dir, &task)));
+                    let result = data::start(&dir, &task);
+                    let _ = tx.send(Msg::Started { group, result });
                 });
             }
         }

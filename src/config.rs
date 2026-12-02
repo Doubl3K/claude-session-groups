@@ -9,7 +9,8 @@ use serde_json::{Map, Value};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
-    /// Group names in display order. Sessions in none of them are listed as "Ungrouped".
+    /// Group paths in display order; "a/b" is the group b inside a. Sessions in none of
+    /// them are listed as "Ungrouped".
     #[serde(default)]
     pub groups: Vec<String>,
     /// Session key to group name.
@@ -21,6 +22,9 @@ pub struct Config {
     /// `groups`, so restoring one puts it back where it was.
     #[serde(default)]
     pub archived: Vec<String>,
+    /// Single sessions moved into the archive, whatever group they are in.
+    #[serde(default)]
+    pub archived_sessions: Vec<String>,
     /// Session key to the name shown here; Claude's own name stays untouched.
     #[serde(default)]
     pub names: BTreeMap<String, String>,
@@ -29,6 +33,9 @@ pub struct Config {
     /// Session key to a one-line description.
     #[serde(default)]
     pub notes: BTreeMap<String, String>,
+    /// Group name to a one-line description.
+    #[serde(default)]
+    pub group_notes: BTreeMap<String, String>,
     /// Group names that are folded.
     #[serde(default)]
     pub collapsed: Vec<String>,
