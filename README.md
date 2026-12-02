@@ -40,6 +40,7 @@ only match sessions that exist on both.
 | N / S | Toggle the alerts (toast and blinking row) / the sound |
 | c | Start a background session in a directory you pick (Tab completes the path) |
 | i | Type a task and start a session in the focused group (in the focused session's directory); with no group focused it goes to Ungrouped |
+| U | Toggle the auto-update (see below) |
 | ? | Show this key list inside the app |
 | q / Ctrl+C | Quit |
 
@@ -115,12 +116,24 @@ another one alerts when you return.
   "collapsed": [],
   "notify": true,
   "sound": true,
-  "dock": false
+  "dock": false,
+  "auto_update": true
 }
 ```
 
 `groups` is the display order, archived groups included, so a restored group returns
 to its old place. Sessions not in `assign` are listed as Ungrouped.
+
+## Auto-update
+
+On by default; **U**, or Settings (`.`), toggles it (`auto_update` in the config, read again at every check).
+Ten seconds after start and then hourly, the app asks GitHub for the newest commit of
+the repo's default branch. When it differs from the last one installed, it pulls it
+into its own clone (`~/.cache/claude-project-manager/src`, your checkout is never
+touched), runs `cargo install --path . --locked --force` and shows
+"⟳ new version ready: restart" in the status bar (plus the sound, if on). The running
+copy is not replaced; restart it to use the new one. It needs a signed-in `git` for the
+private repo (`gh auth setup-git`) and `cargo`. The first run on a device rebuilds once.
 
 ## How it works
 

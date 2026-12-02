@@ -155,6 +155,8 @@ pub struct App {
     pub attention: HashMap<String, Attention>,
     /// The alert sound is due; whoever owns the audio takes it with `mem::take`.
     pub ring: bool,
+    /// A newer version is installed; this one keeps running until restarted.
+    pub update_ready: bool,
     /// The last messages of one session, as the preview worker last reported them.
     pub preview: Option<(String, Vec<Message>)>,
     /// Context tokens of the previewed session, by key.
@@ -193,6 +195,7 @@ impl App {
             toasts: Vec::new(),
             attention: HashMap::new(),
             ring: false,
+            update_ready: false,
             preview: None,
             context: None,
             usage: data::plan_usage(data::now_ms() / 1000),
@@ -252,6 +255,12 @@ impl App {
                 self.context = context.map(|c| (key.clone(), c));
                 self.preview = Some((key, messages));
             }
+            Msg::Updated(Ok(version)) => {
+                self.update_ready = true;
+                self.message = format!("Update {version} installed. Restart to use it.");
+                self.ring |= self.config.sound;
+            }
+            Msg::Updated(Err(e)) => self.message = format!("update failed: {e}"),
             Msg::Removed { key, name, result } => match result {
                 Ok(()) => {
                     self.message = format!("Removed {name}. Its conversation is kept.");
@@ -719,6 +728,10 @@ impl App {
                 self.message = format!("Sound {}.", on_off(!self.config.sound));
                 self.change(|c| c.sound = !c.sound);
             }
+            KeyCode::Char('U') => {
+                self.message = format!("Auto-update {}.", on_off(!self.config.auto_update));
+                self.change(|c| c.auto_update = !c.auto_update);
+            }
             _ => {}
         }
         Effect::None
@@ -737,7 +750,7 @@ impl App {
 
     fn settings_key(&mut self, tab: Tab, code: KeyCode) {
         let len = match tab {
-            Tab::General => 4,
+            Tab::General => 5,
             Tab::Themes => crate::ui::THEMES.len(),
         };
         match code {
@@ -754,7 +767,8 @@ impl App {
                 (Tab::General, 0) => self.change(|c| c.notify = !c.notify),
                 (Tab::General, 1) => self.change(|c| c.sound = !c.sound),
                 (Tab::General, 2) => self.change(|c| c.dock = !c.dock),
-                (Tab::General, _) => self.change(|c| c.confirm_delete = !c.confirm_delete),
+                (Tab::General, 3) => self.change(|c| c.confirm_delete = !c.confirm_delete),
+                (Tab::General, _) => self.change(|c| c.auto_update = !c.auto_update),
                 (Tab::Themes, i) => self.change(|c| c.theme = crate::ui::THEMES[i].0.into()),
             },
             _ => {}
@@ -796,11 +810,15 @@ impl App {
                 && !ctrl
                 && matches!(
                     self.input,
-                    Some(Input { prompt: Prompt::DeleteGroup { .. }, .. })
+                    Some(Input {
+                        prompt: Prompt::DeleteGroup { .. },
+                        ..
+                    })
                 )
             {
                 self.change(|c| c.confirm_delete = false);
-                self.message = "Groups are deleted without asking. Turn it back on in settings.".into();
+                self.message =
+                    "Groups are deleted without asking. Turn it back on in settings.".into();
                 return self.submit();
             }
             self.input = None;
@@ -1447,6 +1465,17 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_update_asks_for_a_restart_and_u_toggles_it() {
+        let (mut app, dir) = app("update", vec![]);
+        app.receive(Msg::Updated(Ok("abc1234".into())));
+        assert!(app.update_ready && app.ring && app.message.contains("Restart"));
+        assert!(app.config.auto_update);
+        app.key(KeyEvent::from(KeyCode::Char('U')));
+        assert!(!app.config.auto_update);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn toasts_use_the_names_given_here() {
         let (mut app, dir) = app("toastname", vec![session("a", "working")]);
         press(&mut app, KeyCode::Down);
@@ -1519,7 +1548,10 @@ mod tests {
         chr(&mut app, 'x');
         assert!(matches!(
             app.input,
-            Some(Input { prompt: Prompt::DeleteGroup { sessions: 1, .. }, .. })
+            Some(Input {
+                prompt: Prompt::DeleteGroup { sessions: 1, .. },
+                ..
+            })
         ));
         chr(&mut app, 'n'); // anything but y cancels
         assert!(app.input.is_none() && app.config.groups == ["Work"]);
@@ -1529,7 +1561,13 @@ mod tests {
         // an empty group asks too
         make_group(&mut app, "Empty");
         chr(&mut app, 'x');
-        assert!(matches!(app.input, Some(Input { prompt: Prompt::DeleteGroup { .. }, .. })));
+        assert!(matches!(
+            app.input,
+            Some(Input {
+                prompt: Prompt::DeleteGroup { .. },
+                ..
+            })
+        ));
         chr(&mut app, 'n');
         assert_eq!(app.config.groups, ["Empty"]);
         // d deletes and stops the questions
@@ -1544,7 +1582,10 @@ mod tests {
 
     #[test]
     fn x_archives_a_session_and_restores_it_from_the_archive() {
-        let (mut app, dir) = app("x-session", vec![session("a", "done"), session("b", "done")]);
+        let (mut app, dir) = app(
+            "x-session",
+            vec![session("a", "done"), session("b", "done")],
+        );
         press(&mut app, KeyCode::Down); // a
         chr(&mut app, 'x');
         assert_eq!(app.config.archived_sessions, ["a"]);

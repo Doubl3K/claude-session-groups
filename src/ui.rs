@@ -163,6 +163,10 @@ const KEYS: &[(&str, &str)] = &[
     ("N  S", "Toggle alerts (toast, flash) · sound"),
     ("p", "Open sessions in the info pane · or full screen"),
     (".", "Settings: general · themes"),
+    (
+        "U",
+        "Toggle auto-update (installs new versions; restart to use)",
+    ),
     ("?", "This list"),
     ("q", "Quit"),
     ("← Ctrl+Z", "In a session: back here"),
@@ -962,7 +966,15 @@ fn draw_status(frame: &mut Frame, app: &App, total: usize, area: Rect) {
         toggle("sound", app.config.sound),
         Span::raw("  "),
         toggle("dock", app.config.dock),
+        Span::raw("  "),
+        toggle("update", app.config.auto_update),
     ];
+    if app.update_ready {
+        left.push(Span::styled(
+            "  ⟳ new version ready: restart",
+            Style::new().fg(YELLOW()).bold(),
+        ));
+    }
     if !app.config.hidden.is_empty() {
         left.push(Span::styled(
             format!("  {} hidden", app.config.hidden.len()),
@@ -1059,7 +1071,11 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     for (key, what) in KEYS {
         for (i, part) in wrap(what, room).into_iter().enumerate() {
-            let key = if i == 0 { format!(" {key:<16}") } else { " ".repeat(17) };
+            let key = if i == 0 {
+                format!(" {key:<16}")
+            } else {
+                " ".repeat(17)
+            };
             lines.push(Line::from(vec![
                 Span::styled(key, Style::new().fg(YELLOW()).bold()),
                 Span::styled(part, Style::new().fg(FG())),
@@ -1075,7 +1091,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
-    let rect = centered(area, 44, 9);
+    let rect = centered(area, 44, 10);
     let tab_label = |t: Tab, text: &'static str| {
         let style = if t == tab {
             Style::new().fg(DARK()).bg(BLUE()).bold()
@@ -1100,6 +1116,7 @@ fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
             ("Sound", c.sound),
             ("Sessions in the info pane", c.dock),
             ("Ask before deleting a group", c.confirm_delete),
+            ("Auto-update (restart to use)", c.auto_update),
         ]
         .map(|(name, on)| (format!("{name:<29}{}", on_off(on)), on))
         .into(),
@@ -1141,23 +1158,33 @@ fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
 }
 
 /// The question before a session is removed or a group with content is deleted.
-fn draw_confirm(frame: &mut Frame, title: &str, name: &str, detail: &str, footer: &str, area: Rect) {
+fn draw_confirm(
+    frame: &mut Frame,
+    title: &str,
+    name: &str,
+    detail: &str,
+    footer: &str,
+    area: Rect,
+) {
     let width = area.width.min(64);
     let detail = wrap(detail, usize::from(width).saturating_sub(4));
     let rect = centered(area, width, detail.len() as u16 + 3);
-    let block = popup_block(title.into(), RED()).title_bottom(
-        Line::from(Span::styled(
-            footer,
-            Style::new().fg(FAINT()),
-        ))
-        .right_aligned(),
-    );
+    let block = popup_block(title.into(), RED())
+        .title_bottom(Line::from(Span::styled(footer, Style::new().fg(FAINT()))).right_aligned());
     let inner = block.inner(rect);
     let name = fit(name, usize::from(inner.width).saturating_sub(4));
     let mut lines = vec![
-        Line::from(format!(" {} “{name}”?", title.split(' ').next().unwrap_or(""))).fg(FG()),
+        Line::from(format!(
+            " {} “{name}”?",
+            title.split(' ').next().unwrap_or("")
+        ))
+        .fg(FG()),
     ];
-    lines.extend(detail.into_iter().map(|d| Line::from(format!(" {d}")).fg(MUTED())));
+    lines.extend(
+        detail
+            .into_iter()
+            .map(|d| Line::from(format!(" {d}")).fg(MUTED())),
+    );
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1182,7 +1209,9 @@ fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area:
             let detail = if sessions + subgroups == 0 {
                 "The group is empty.".to_string()
             } else {
-                format!("{subgroups} subgroups and {sessions} sessions inside; the sessions stay in Ungrouped.")
+                format!(
+                    "{subgroups} subgroups and {sessions} sessions inside; the sessions stay in Ungrouped."
+                )
             };
             let footer = " y yes · n no · d don't ask again ";
             return draw_confirm(frame, "Delete group", group, &detail, footer, area);

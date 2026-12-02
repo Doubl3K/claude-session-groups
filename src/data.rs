@@ -75,6 +75,8 @@ pub enum Msg {
         group: Option<String>,
         result: Result<String, String>,
     },
+    /// The updater installed a new version (its short commit), or failed.
+    Updated(Result<String, String>),
     /// The last messages of one session's conversation.
     Preview {
         key: String,
@@ -145,7 +147,10 @@ fn parse_state(id: &str, text: &str) -> Option<Session> {
     // `state` keeps the last turn's verdict while the next turn is already running.
     // A pending question or approval (multiple choice, permission) sets only the
     // tempo to "blocked"; `state` can still say "working".
-    let busy = file.in_flight.as_ref().is_some_and(|f| f.tasks + f.queued > 0);
+    let busy = file
+        .in_flight
+        .as_ref()
+        .is_some_and(|f| f.tasks + f.queued > 0);
     let state = match file.tempo.as_deref() {
         Some("active") => "working".to_string(),
         Some("blocked") => "blocked".to_string(),

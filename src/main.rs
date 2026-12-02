@@ -9,6 +9,7 @@ mod config;
 mod data;
 mod notify;
 mod ui;
+mod update;
 
 use std::io::{self, stdout};
 use std::process::ExitCode;
@@ -60,6 +61,7 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     data::watch_files(tx.clone());
     data::poll_cli(tx.clone());
+    update::watch(config::config_path(), tx.clone());
     let (jobs, jobs_rx) = mpsc::channel();
     data::watch_preview(jobs_rx, tx.clone());
     let mut asked: Option<PreviewJob> = None;
