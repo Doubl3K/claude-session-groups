@@ -62,6 +62,12 @@ pub enum Prompt {
         id: String,
         name: String,
     },
+    /// Deleting a group that still holds sessions or subgroups; waits for `y`.
+    DeleteGroup {
+        group: String,
+        sessions: usize,
+        subgroups: usize,
+    },
 }
 
 pub struct Input {
@@ -90,6 +96,8 @@ pub enum Effect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
     Done,
+    /// The turn ended with a next step suggested: the row flashes, nothing more.
+    Idle,
     /// Waiting for the user ("blocked" in Claude's terms).
     Input,
     Failed,
@@ -99,6 +107,7 @@ impl Kind {
     fn of(state: &str) -> Option<Kind> {
         match state {
             "done" => Some(Kind::Done),
+            "idle" => Some(Kind::Idle),
             "blocked" => Some(Kind::Input),
             "failed" => Some(Kind::Failed),
             _ => None,
@@ -263,7 +272,8 @@ impl App {
     }
 
     fn archived(&self, key: &str) -> bool {
-        archived_in(&self.config.archived, self.group_of(key))
+        self.config.archived_sessions.iter().any(|k| k == key)
+            || archived_in(&self.config.archived, self.group_of(key))
     }
 
     /// What Tab would put in the prompt for the group name typed so far.
@@ -310,13 +320,15 @@ impl App {
                 let until = now + ATTENTION_MS;
                 self.attention
                     .insert(s.key.clone(), Attention { kind, until });
-                self.toasts.push(Toast {
-                    kind,
-                    name: s.name.clone(),
-                    until: now + TOAST_MS,
-                });
+                if kind != Kind::Idle {
+                    self.toasts.push(Toast {
+                        kind,
+                        name: s.name.clone(),
+                        until: now + TOAST_MS,
+                    });
+                }
             }
-            self.ring |= self.config.sound;
+            self.ring |= self.config.sound && kind != Kind::Idle;
         }
         self.previous = all.into_iter().map(|s| (s.key, s.state)).collect();
     }
@@ -358,7 +370,7 @@ impl App {
     pub fn rows(&mut self) -> Vec<Row> {
         let mut buckets: HashMap<String, Vec<Session>> = HashMap::new();
         for s in self.sessions() {
-            if self.config.hidden.contains(&s.key) {
+            if self.config.hidden.contains(&s.key) || self.archived(&s.key) != self.archive {
                 continue;
             }
             buckets
@@ -366,16 +378,18 @@ impl App {
                 .or_default()
                 .push(s);
         }
-        // the archive shows the archived groups; the main list shows the rest
+        // the archive shows the archived groups and the groups of archived sessions
         let ungrouped = buckets
             .contains_key(UNGROUPED)
-            .then(|| (UNGROUPED.to_string(), 0, UNGROUPED.to_string()))
-            .filter(|_| !self.archive);
+            .then(|| (UNGROUPED.to_string(), 0, UNGROUPED.to_string()));
         let shown: Vec<String> = self
             .config
             .groups
             .iter()
-            .filter(|g| archived_in(&self.config.archived, g) == self.archive)
+            .filter(|g| {
+                archived_in(&self.config.archived, g) == self.archive
+                    || (self.archive && buckets.contains_key(*g))
+            })
             .cloned()
             .collect();
         let order: Vec<_> = tree(&shown).into_iter().chain(ungrouped).collect();
@@ -649,20 +663,49 @@ impl App {
             }
             KeyCode::Char('x') => match row {
                 Some(Row {
+                    session: Some(s), ..
+                }) => {
+                    // archived, not removed: the session and its conversation stay
+                    let to_archive = !self.archive;
+                    self.message = if to_archive {
+                        format!("Archived {}. Shift+A shows the archive.", s.name)
+                    } else {
+                        format!("Restored {} (a restores its group).", s.name)
+                    };
+                    self.attention.remove(&s.key);
+                    self.change(|c| config::set(&mut c.archived_sessions, &s.key, to_archive));
+                }
+                Some(Row {
                     group,
                     session: None,
                     ..
                 }) if group != UNGROUPED => {
-                    // the groups inside go too; their sessions fall back to Ungrouped
-                    self.change(|c| {
-                        c.groups.retain(|g| !under(g, group));
-                        c.assign.retain(|_, g| !under(g, group));
-                        c.group_notes.retain(|g, _| !under(g, group));
-                        c.collapsed.retain(|g| !under(g, group));
-                        c.archived.retain(|g| !under(g, group));
-                    });
+                    let sessions = self
+                        .sessions()
+                        .iter()
+                        .filter(|s| under(self.group_of(&s.key), group))
+                        .count();
+                    let subgroups = self
+                        .config
+                        .groups
+                        .iter()
+                        .filter(|g| *g != group && under(g, group))
+                        .count();
+                    if sessions + subgroups == 0 {
+                        self.delete_group(group);
+                    } else {
+                        let group = group.clone();
+                        self.input = Some(Input {
+                            prompt: Prompt::DeleteGroup {
+                                group,
+                                sessions,
+                                subgroups,
+                            },
+                            text: String::new(),
+                        });
+                    }
                 }
-                _ => self.message = "x deletes the selected group; its sessions stay.".into(),
+                _ => self.message = "x archives a session or deletes a group.".into(),
             },
             KeyCode::Char('N') => {
                 self.message = format!("Notifications {}.", on_off(!self.config.notify));
@@ -725,10 +768,21 @@ impl App {
         }
     }
 
+    /// The groups inside go too; their sessions fall back to Ungrouped.
+    fn delete_group(&mut self, group: &str) {
+        self.change(|c| {
+            c.groups.retain(|g| !under(g, group));
+            c.assign.retain(|_, g| !under(g, group));
+            c.group_notes.retain(|g, _| !under(g, group));
+            c.collapsed.retain(|g| !under(g, group));
+            c.archived.retain(|g| !under(g, group));
+        });
+    }
+
     // shortcut: edits at the end of the line only; add a cursor if long tasks hurt
     fn input_key(&mut self, code: KeyCode, ctrl: bool) -> Effect {
         if let Some(Input {
-            prompt: Prompt::Remove { .. },
+            prompt: Prompt::Remove { .. } | Prompt::DeleteGroup { .. },
             ..
         }) = &self.input
         {
@@ -773,6 +827,10 @@ impl App {
         // These take an empty text too: it clears the name, the tags or the description.
         let prompt = match prompt {
             Prompt::Remove { key, id, name } => return Effect::Remove { id, key, name },
+            Prompt::DeleteGroup { group, .. } => {
+                self.delete_group(&group);
+                return Effect::None;
+            }
             Prompt::Rename { key } => {
                 self.change(|c| match text {
                     "" => drop(c.names.remove(&key)),
@@ -856,6 +914,7 @@ impl App {
             }
             // handled above
             Prompt::Remove { .. }
+            | Prompt::DeleteGroup { .. }
             | Prompt::Rename { .. }
             | Prompt::Tags { .. }
             | Prompt::Describe { .. }
@@ -1173,6 +1232,7 @@ mod tests {
         assert_eq!(layout(&mut app)[0], "[Play]", "already first");
 
         chr(&mut app, 'x'); // delete Play: b falls back to Ungrouped
+        chr(&mut app, 'y');
         assert_eq!(layout(&mut app), ["[Work]", "a", "[Ungrouped]", "b"]);
         assert!(!app.config.assign.contains_key("b"));
 
@@ -1438,6 +1498,45 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_group_with_content_asks_first() {
+        let (mut app, dir) = app("x-ask", vec![session("a", "done")]);
+        press(&mut app, KeyCode::Down);
+        move_to(&mut app, "Work");
+        press(&mut app, KeyCode::Up); // the Work header
+        chr(&mut app, 'x');
+        assert!(matches!(
+            app.input,
+            Some(Input { prompt: Prompt::DeleteGroup { sessions: 1, .. }, .. })
+        ));
+        chr(&mut app, 'n'); // anything but y cancels
+        assert!(app.input.is_none() && app.config.groups == ["Work"]);
+        chr(&mut app, 'x');
+        chr(&mut app, 'y');
+        assert!(app.config.groups.is_empty());
+        // an empty group goes without a question
+        make_group(&mut app, "Empty");
+        chr(&mut app, 'x');
+        assert!(app.input.is_none() && app.config.groups.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn x_archives_a_session_and_restores_it_from_the_archive() {
+        let (mut app, dir) = app("x-session", vec![session("a", "done"), session("b", "done")]);
+        press(&mut app, KeyCode::Down); // a
+        chr(&mut app, 'x');
+        assert_eq!(app.config.archived_sessions, ["a"]);
+        assert_eq!(layout(&mut app), ["[Ungrouped]", "b"]);
+
+        chr(&mut app, 'A');
+        assert_eq!(layout(&mut app), ["[Ungrouped]", "a"]);
+        press(&mut app, KeyCode::Down);
+        chr(&mut app, 'x'); // in the archive x restores
+        assert!(app.config.archived_sessions.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn archive_a_group_and_bring_it_back_where_it_was() {
         let (mut app, dir) = app("archive", vec![session("a", "done"), session("b", "done")]);
         press(&mut app, KeyCode::Down); // a
@@ -1626,8 +1725,18 @@ mod tests {
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Up);
         chr(&mut app, 'x');
+        chr(&mut app, 'y');
         assert!(app.config.groups.is_empty() && app.config.group_notes.is_empty());
         assert_eq!(layout(&mut app), ["[Ungrouped]", "a", "b"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_idle_session_flashes_without_toast_or_sound() {
+        let (mut app, dir) = app("idle-alert", vec![session("a", "working")]);
+        app.receive(Msg::Files(vec![session("a", "idle")]));
+        assert_eq!(app.attention["a"].kind, Kind::Idle);
+        assert!(app.toasts.is_empty() && !app.ring);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

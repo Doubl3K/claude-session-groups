@@ -149,7 +149,7 @@ const KEYS: &[(&str, &str)] = &[
     ("n", "New group; a/b puts b inside a, Tab completes"),
     ("m", "Move the session into a group"),
     ("J  K", "Move the group down · up"),
-    ("x", "Delete the group and its subgroups (sessions stay)"),
+    ("x", "Archive session · delete group (asks if not empty)"),
     ("a  A", "Archive · restore the group · show the archive"),
     ("Ctrl+H  ⌫", "Hide the session"),
     ("H", "Show all hidden sessions"),
@@ -157,7 +157,7 @@ const KEYS: &[(&str, &str)] = &[
         "r  t  e",
         "Rename · tag · describe the session (e: group too)",
     ),
-    ("d", "Remove the session (asks first)"),
+    ("d", "Remove the session for good (asks first)"),
     ("c", "New session (asks for a directory)"),
     ("i", "New session in this group, here: type the task"),
     ("N  S", "Toggle alerts (toast, flash) · sound"),
@@ -177,7 +177,14 @@ pub fn draw(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState) ->
 fn draw_at(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState, now: u64) -> Rect {
     set_theme(&app.config.theme);
     let area = frame.area();
-    let [body, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    // a text prompt gets its own line above the status bar, like Claude Code's input
+    let typing = app.input.as_ref().is_some_and(|i| !is_confirm(&i.prompt));
+    let [body, line, status] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(u16::from(typing)),
+        Constraint::Length(1),
+    ])
+    .areas(area);
     let step = tick(now);
 
     let (list_area, preview) = split(body);
@@ -197,7 +204,7 @@ fn draw_at(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState, now
         draw_settings(frame, app, tab, area);
     }
     if let Some(input) = &app.input {
-        draw_prompt(frame, input, app.suggestion().as_deref(), area);
+        draw_prompt(frame, input, app.suggestion().as_deref(), area, line);
     }
     rows_area
 }
@@ -381,6 +388,7 @@ fn state_look(state: &str) -> (&'static str, Color) {
         "working" => ("●", YELLOW()),
         "blocked" => ("◆", MAGENTA()),
         "done" => ("✓", GREEN()),
+        "idle" => ("◇", MAGENTA()),
         "failed" => ("✗", RED()),
         "stopped" => ("○", FAINT()),
         _ => ("◌", FAINT()),
@@ -433,6 +441,7 @@ fn state_spans(s: &Session, step: u64) -> Vec<Span<'static>> {
         "blocked" => Style::new().fg(MAGENTA()).bold(),
         "failed" => Style::new().fg(RED()),
         "done" => Style::new().fg(MUTED()),
+        "idle" => Style::new().fg(MAGENTA()),
         _ => Style::new().fg(FAINT()),
     };
     vec![
@@ -443,7 +452,7 @@ fn state_spans(s: &Session, step: u64) -> Vec<Span<'static>> {
 }
 
 /// A row that waits for the user blinks in its colour: white when a session needs
-/// input, green when it is done, red when it failed.
+/// input, green when it is done, purple when it is idle, red when it failed.
 fn flash(kind: Kind, step: u64) -> Option<Color> {
     if !(step / FLASH_TICKS).is_multiple_of(2) {
         return None;
@@ -451,6 +460,7 @@ fn flash(kind: Kind, step: u64) -> Option<Color> {
     Some(match kind {
         Kind::Input => WHITE(),
         Kind::Done => GREEN(),
+        Kind::Idle => MAGENTA(),
         Kind::Failed => RED(),
     })
 }
@@ -549,6 +559,15 @@ fn header(app: &App, row: &Row, selected: bool, width: usize) -> Line<'static> {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(icon, Style::new().fg(color)));
         spans.push(Span::styled(format!(" {n}"), Style::new().fg(MUTED())));
+    }
+    if let Some(note) = app.config.group_notes.get(&row.group) {
+        let room = width.saturating_sub(Line::from(spans.clone()).width() + 4);
+        if room > 3 {
+            spans.push(Span::styled(
+                format!("  {}", fit(note, room)),
+                Style::new().fg(FAINT()).italic(),
+            ));
+        }
     }
     if let Some(note) = app.config.group_notes.get(&row.group) {
         let room = width.saturating_sub(Line::from(spans.clone()).width() + 4);
@@ -692,6 +711,16 @@ fn preview_text(app: &App, row: &Row, now: u64, size: (usize, usize)) -> Text<'s
         }
         if row.states.is_empty() {
             lines.push(Line::from(" empty").fg(FAINT()).italic());
+        }
+        if let Some(note) = app.config.group_notes.get(&row.group) {
+            lines.push(Line::from(""));
+            for (i, part) in wrap(note, size.0.saturating_sub(8)).into_iter().enumerate() {
+                let label = if i == 0 { "note" } else { "" };
+                lines.push(field(
+                    label,
+                    vec![Span::styled(part, Style::new().fg(YELLOW()))],
+                ));
+            }
         }
         if let Some(note) = app.config.group_notes.get(&row.group) {
             lines.push(Line::from(""));
@@ -940,9 +969,10 @@ fn draw_status(frame: &mut Frame, app: &App, total: usize, area: Rect) {
             Style::new().fg(YELLOW()),
         ));
     }
-    if !app.archive && !app.config.archived.is_empty() {
+    let archived = app.config.archived.len() + app.config.archived_sessions.len();
+    if !app.archive && archived > 0 {
         left.push(Span::styled(
-            format!("  {} archived", app.config.archived.len()),
+            format!("  {archived} archived"),
             Style::new().fg(MUTED()),
         ));
     }
@@ -1009,6 +1039,7 @@ fn draw_toasts(frame: &mut Frame, app: &App, area: Rect, now: u64) {
         let rect = Rect::new(area.right() - width - 1, y, width, 3);
         let (title, color) = match toast.kind {
             Kind::Done => ("✓ Done", GREEN()),
+            Kind::Idle => ("◇ Idle", MAGENTA()),
             Kind::Input => ("◆ Needs input", WHITE()),
             Kind::Failed => ("✗ Failed", RED()),
         };
@@ -1022,16 +1053,20 @@ fn draw_toasts(frame: &mut Frame, app: &App, area: Rect, now: u64) {
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {
-    let rect = centered(area, 58, KEYS.len() as u16 + 2);
-    let lines: Vec<Line> = KEYS
-        .iter()
-        .map(|(key, what)| {
-            Line::from(vec![
-                Span::styled(format!(" {key:<14}"), Style::new().fg(YELLOW()).bold()),
-                Span::styled(*what, Style::new().fg(FG())),
-            ])
-        })
-        .collect();
+    let width = area.width.min(74);
+    // key column (15) plus the borders; long descriptions wrap under themselves
+    let room = usize::from(width).saturating_sub(19);
+    let mut lines: Vec<Line> = Vec::new();
+    for (key, what) in KEYS {
+        for (i, part) in wrap(what, room).into_iter().enumerate() {
+            let key = if i == 0 { format!(" {key:<16}") } else { " ".repeat(17) };
+            lines.push(Line::from(vec![
+                Span::styled(key, Style::new().fg(YELLOW()).bold()),
+                Span::styled(part, Style::new().fg(FG())),
+            ]));
+        }
+    }
+    let rect = centered(area, width, lines.len() as u16 + 2);
     let block = popup_block("Keys".into(), MAGENTA()).title_bottom(
         Line::from(Span::styled(" any key closes ", Style::new().fg(FAINT()))).right_aligned(),
     );
@@ -1104,10 +1139,12 @@ fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
-/// The question before a session is removed.
-fn draw_confirm(frame: &mut Frame, name: &str, area: Rect) {
-    let rect = centered(area, 64, 4);
-    let block = popup_block("Remove session".into(), RED()).title_bottom(
+/// The question before a session is removed or a group with content is deleted.
+fn draw_confirm(frame: &mut Frame, title: &str, name: &str, detail: &str, area: Rect) {
+    let width = area.width.min(64);
+    let detail = wrap(detail, usize::from(width).saturating_sub(4));
+    let rect = centered(area, width, detail.len() as u16 + 3);
+    let block = popup_block(title.into(), RED()).title_bottom(
         Line::from(Span::styled(
             " y confirm · any other key cancels ",
             Style::new().fg(FAINT()),
@@ -1116,18 +1153,35 @@ fn draw_confirm(frame: &mut Frame, name: &str, area: Rect) {
     );
     let inner = block.inner(rect);
     let name = fit(name, usize::from(inner.width).saturating_sub(4));
-    let lines = vec![
-        Line::from(format!(" Remove “{name}”?")).fg(FG()),
-        Line::from(" Its conversation is kept; a worktree goes only if safe.").fg(MUTED()),
+    let mut lines = vec![
+        Line::from(format!(" {} “{name}”?", title.split(' ').next().unwrap_or(""))).fg(FG()),
     ];
+    lines.extend(detail.into_iter().map(|d| Line::from(format!(" {d}")).fg(MUTED())));
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area: Rect) {
+fn is_confirm(prompt: &Prompt) -> bool {
+    matches!(prompt, Prompt::Remove { .. } | Prompt::DeleteGroup { .. })
+}
+
+fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area: Rect, line: Rect) {
     let (title, completes) = match &input.prompt {
-        Prompt::Remove { name, .. } => return draw_confirm(frame, name, area),
+        Prompt::Remove { name, .. } => {
+            let detail = "Its conversation is kept; a worktree goes only if safe.";
+            return draw_confirm(frame, "Remove session", name, detail, area);
+        }
+        Prompt::DeleteGroup {
+            group,
+            sessions,
+            subgroups,
+        } => {
+            let detail = format!(
+                "{subgroups} subgroups and {sessions} sessions inside; the sessions stay in Ungrouped."
+            );
+            return draw_confirm(frame, "Delete group", group, &detail, area);
+        }
         Prompt::NewGroup => ("New group (a/b nests it)".to_string(), true),
         Prompt::Move { .. } => ("Move to group".to_string(), true),
         Prompt::Rename { .. } => ("Rename session".to_string(), false),
@@ -1145,29 +1199,38 @@ fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area:
     } else {
         " Enter ok · Esc cancel "
     };
-    let rect = centered(area, 64, 3);
-    let block = popup_block(title, CYAN())
-        .title_bottom(Line::from(Span::styled(hint, Style::new().fg(FAINT()))).right_aligned());
-    let inner = block.inner(rect);
+    let head = format!(" {title} ❯ ");
+    let hint_w = Line::from(hint).width();
+    let head_w = Line::from(head.as_str()).width();
+    // room for the text and the cursor; the hint gives way on a narrow terminal
+    let room = usize::from(line.width).saturating_sub(head_w + 1);
+    let show_hint = room > hint_w + 20;
+    let room = if show_hint { room - hint_w } else { room };
     // show the end of a line that is too long
-    let mut shown = format!(" {}", input.text);
-    while !shown.is_empty() && Line::from(shown.as_str()).width() >= usize::from(inner.width) {
+    let mut shown = input.text.clone();
+    while !shown.is_empty() && Line::from(shown.as_str()).width() > room {
         shown.remove(0);
     }
-    let end = Line::from(shown.as_str()).width() as u16;
-    frame.render_widget(Clear, rect);
-    frame.render_widget(block, rect);
+    let end = (head_w + Line::from(shown.as_str()).width()) as u16;
     // what Tab would write: the missing end of the name, or the whole name when it differs
     let ghost = suggestion.map(|s| match s.strip_prefix(input.text.as_str()) {
         Some(rest) => rest.to_string(),
         None => format!("  ⇥ {s}"),
     });
-    let line = Line::from(vec![
+    let text = Line::from(vec![
+        Span::styled(head, Style::new().fg(CYAN()).bold()),
         Span::styled(shown, Style::new().fg(FG())),
         Span::styled(ghost.unwrap_or_default(), Style::new().fg(FAINT())),
     ]);
-    frame.render_widget(line, inner);
-    frame.set_cursor_position((inner.x + end, inner.y));
+    frame.render_widget(Clear, line);
+    frame.render_widget(text, line);
+    if show_hint {
+        frame.render_widget(
+            Line::from(Span::styled(hint, Style::new().fg(FAINT()))).right_aligned(),
+            line,
+        );
+    }
+    frame.set_cursor_position((line.x + end, line.y));
 }
 
 #[cfg(test)]
@@ -1301,7 +1364,10 @@ mod tests {
             );
         }
         app.help = true;
-        assert!(render(&mut app, 140, 24).contains("any key closes"));
+        let help = render(&mut app, 140, 40);
+        assert!(help.contains("any key closes"));
+        // the longest description wraps instead of being cut off at the border
+        assert!(help.contains("not empty)"), "{help}");
     }
 
     fn strip(step: u64) -> String {

@@ -114,6 +114,16 @@ struct StateFile {
     created_at: Option<String>,
     detail: Option<String>,
     link_scan_path: Option<String>,
+    in_flight: Option<InFlight>,
+}
+
+/// Work still running or queued after the turn ended.
+#[derive(Deserialize)]
+struct InFlight {
+    #[serde(default)]
+    tasks: u64,
+    #[serde(default)]
+    queued: u64,
 }
 
 #[derive(Deserialize)]
@@ -133,13 +143,23 @@ struct CliSession {
 fn parse_state(id: &str, text: &str) -> Option<Session> {
     let file: StateFile = serde_json::from_str(text).ok()?;
     // `state` keeps the last turn's verdict while the next turn is already running.
-    let active = file.tempo.as_deref() == Some("active");
+    // A pending question or approval (multiple choice, permission) sets only the
+    // tempo to "blocked"; `state` can still say "working".
+    let busy = file.in_flight.as_ref().is_some_and(|f| f.tasks + f.queued > 0);
+    let state = match file.tempo.as_deref() {
+        Some("active") => "working".to_string(),
+        Some("blocked") => "blocked".to_string(),
+        // "working" with an idle tempo is a reply that ended on "Next: ..." and
+        // nothing is running: the turn is over but the task is not
+        Some("idle") if file.state == "working" && !busy => "idle".to_string(),
+        _ => file.state,
+    };
     Some(Session {
         id: Some(id.into()),
         key: id.into(),
         cwd: file.cwd,
         name: file.name.unwrap_or_else(|| id.into()),
-        state: if active { "working".into() } else { file.state },
+        state,
         interactive: false,
         created: file.created_at.unwrap_or_default(),
         started: 0,
@@ -537,6 +557,15 @@ mod tests {
         assert_eq!(parse_state("id", json).unwrap().state, "working");
         let idle = json.replace("active", "idle");
         assert_eq!(parse_state("id", &idle).unwrap().state, "blocked");
+        // a pending question: the verdict says working, the tempo says it waits
+        let asking = r#"{"state":"working","tempo":"blocked","needs":"pick one","cwd":"/p"}"#;
+        assert_eq!(parse_state("id", asking).unwrap().state, "blocked");
+        // a finished reply that only suggests a next step is idle, not working ...
+        let next = r#"{"state":"working","tempo":"idle","cwd":"/p"}"#;
+        assert_eq!(parse_state("id", next).unwrap().state, "idle");
+        // ... unless a task or queued prompt is still in flight
+        let tasks = r#"{"state":"working","tempo":"idle","cwd":"/p","inFlight":{"tasks":1,"queued":0,"kinds":[]}}"#;
+        assert_eq!(parse_state("id", tasks).unwrap().state, "working");
     }
 
     #[test]

@@ -22,6 +22,9 @@ pub struct Config {
     /// `groups`, so restoring one puts it back where it was.
     #[serde(default)]
     pub archived: Vec<String>,
+    /// Single sessions moved into the archive, whatever group they are in.
+    #[serde(default)]
+    pub archived_sessions: Vec<String>,
     /// Session key to the name shown here; Claude's own name stays untouched.
     #[serde(default)]
     pub names: BTreeMap<String, String>,
