@@ -62,7 +62,7 @@ pub enum Prompt {
         id: String,
         name: String,
     },
-    /// Deleting a group that still holds sessions or subgroups; waits for `y`.
+    /// Deleting a group; `y` deletes, `d` deletes and stops asking, anything else cancels.
     DeleteGroup {
         group: String,
         sessions: usize,
@@ -691,7 +691,7 @@ impl App {
                         .iter()
                         .filter(|g| *g != group && under(g, group))
                         .count();
-                    if sessions + subgroups == 0 {
+                    if !self.config.confirm_delete {
                         self.delete_group(group);
                     } else {
                         let group = group.clone();
@@ -737,7 +737,7 @@ impl App {
 
     fn settings_key(&mut self, tab: Tab, code: KeyCode) {
         let len = match tab {
-            Tab::General => 3,
+            Tab::General => 4,
             Tab::Themes => crate::ui::THEMES.len(),
         };
         match code {
@@ -753,7 +753,8 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') => match (tab, self.setting) {
                 (Tab::General, 0) => self.change(|c| c.notify = !c.notify),
                 (Tab::General, 1) => self.change(|c| c.sound = !c.sound),
-                (Tab::General, _) => self.change(|c| c.dock = !c.dock),
+                (Tab::General, 2) => self.change(|c| c.dock = !c.dock),
+                (Tab::General, _) => self.change(|c| c.confirm_delete = !c.confirm_delete),
                 (Tab::Themes, i) => self.change(|c| c.theme = crate::ui::THEMES[i].0.into()),
             },
             _ => {}
@@ -788,6 +789,18 @@ impl App {
         {
             // a question, not a text field: y confirms, anything else cancels
             if code == KeyCode::Char('y') && !ctrl {
+                return self.submit();
+            }
+            // d: delete, and stop asking
+            if code == KeyCode::Char('d')
+                && !ctrl
+                && matches!(
+                    self.input,
+                    Some(Input { prompt: Prompt::DeleteGroup { .. }, .. })
+                )
+            {
+                self.change(|c| c.confirm_delete = false);
+                self.message = "Groups are deleted without asking. Turn it back on in settings.".into();
                 return self.submit();
             }
             self.input = None;
@@ -1498,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_group_with_content_asks_first() {
+    fn deleting_a_group_asks_first() {
         let (mut app, dir) = app("x-ask", vec![session("a", "done")]);
         press(&mut app, KeyCode::Down);
         move_to(&mut app, "Work");
@@ -1513,8 +1526,17 @@ mod tests {
         chr(&mut app, 'x');
         chr(&mut app, 'y');
         assert!(app.config.groups.is_empty());
-        // an empty group goes without a question
+        // an empty group asks too
         make_group(&mut app, "Empty");
+        chr(&mut app, 'x');
+        assert!(matches!(app.input, Some(Input { prompt: Prompt::DeleteGroup { .. }, .. })));
+        chr(&mut app, 'n');
+        assert_eq!(app.config.groups, ["Empty"]);
+        // d deletes and stops the questions
+        chr(&mut app, 'x');
+        chr(&mut app, 'd');
+        assert!(app.config.groups.is_empty() && !app.config.confirm_delete);
+        make_group(&mut app, "Quiet");
         chr(&mut app, 'x');
         assert!(app.input.is_none() && app.config.groups.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
@@ -1597,6 +1619,7 @@ mod tests {
         assert_eq!(app.config.archived, ["Old"]);
         chr(&mut app, 'A');
         chr(&mut app, 'x');
+        chr(&mut app, 'y');
         assert!(app.config.groups.is_empty() && app.config.archived.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

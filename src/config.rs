@@ -46,6 +46,9 @@ pub struct Config {
     /// Open sessions inside the info pane instead of taking over the whole terminal.
     #[serde(default)]
     pub dock: bool,
+    /// Ask before `x` deletes a group; "Don't ask again" switches it off.
+    #[serde(default = "yes")]
+    pub confirm_delete: bool,
     /// Colour theme, by name (see `ui::THEMES`).
     #[serde(default)]
     pub theme: String,

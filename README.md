@@ -27,7 +27,7 @@ only match sessions that exist on both.
 | n | New empty group. `a/b` makes b a subgroup of a (missing parents are created). Tab takes the grey suggestion: a name that starts with what you typed, else the closest one by edit distance |
 | m | Move the session into a group (new names create the group, Tab completes, `Ungrouped` clears it) |
 | J / K | Move the selected group header down / up |
-| x | Delete the selected group and the groups inside it; their sessions go back to Ungrouped |
+| x | Delete the selected group and the groups inside it (their sessions go back to Ungrouped). Asks first: y yes, n no, d deletes and stops asking (settings turns it back on) |
 | a | Archive the selected group (in the archive: restore it) |
 | A (Shift+A) | Show the archive, or go back to the main list (Esc also goes back) |
 | Ctrl+H (or Backspace) | Hide the session |

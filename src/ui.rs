@@ -149,7 +149,7 @@ const KEYS: &[(&str, &str)] = &[
     ("n", "New group; a/b puts b inside a, Tab completes"),
     ("m", "Move the session into a group"),
     ("J  K", "Move the group down · up"),
-    ("x", "Archive session · delete group (asks if not empty)"),
+    ("x", "Archive session · delete group (always asks)"),
     ("a  A", "Archive · restore the group · show the archive"),
     ("Ctrl+H  ⌫", "Hide the session"),
     ("H", "Show all hidden sessions"),
@@ -1099,8 +1099,9 @@ fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
             ("Alerts (toast, flash)", c.notify),
             ("Sound", c.sound),
             ("Sessions in the info pane", c.dock),
+            ("Ask before deleting a group", c.confirm_delete),
         ]
-        .map(|(name, on)| (format!("{name:<27}{}", on_off(on)), on))
+        .map(|(name, on)| (format!("{name:<29}{}", on_off(on)), on))
         .into(),
         Tab::Themes => THEMES
             .iter()
@@ -1140,13 +1141,13 @@ fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
 }
 
 /// The question before a session is removed or a group with content is deleted.
-fn draw_confirm(frame: &mut Frame, title: &str, name: &str, detail: &str, area: Rect) {
+fn draw_confirm(frame: &mut Frame, title: &str, name: &str, detail: &str, footer: &str, area: Rect) {
     let width = area.width.min(64);
     let detail = wrap(detail, usize::from(width).saturating_sub(4));
     let rect = centered(area, width, detail.len() as u16 + 3);
     let block = popup_block(title.into(), RED()).title_bottom(
         Line::from(Span::styled(
-            " y confirm · any other key cancels ",
+            footer,
             Style::new().fg(FAINT()),
         ))
         .right_aligned(),
@@ -1170,17 +1171,21 @@ fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area:
     let (title, completes) = match &input.prompt {
         Prompt::Remove { name, .. } => {
             let detail = "Its conversation is kept; a worktree goes only if safe.";
-            return draw_confirm(frame, "Remove session", name, detail, area);
+            let footer = " y confirm · any other key cancels ";
+            return draw_confirm(frame, "Remove session", name, detail, footer, area);
         }
         Prompt::DeleteGroup {
             group,
             sessions,
             subgroups,
         } => {
-            let detail = format!(
-                "{subgroups} subgroups and {sessions} sessions inside; the sessions stay in Ungrouped."
-            );
-            return draw_confirm(frame, "Delete group", group, &detail, area);
+            let detail = if sessions + subgroups == 0 {
+                "The group is empty.".to_string()
+            } else {
+                format!("{subgroups} subgroups and {sessions} sessions inside; the sessions stay in Ungrouped.")
+            };
+            let footer = " y yes · n no · d don't ask again ";
+            return draw_confirm(frame, "Delete group", group, &detail, footer, area);
         }
         Prompt::NewGroup => ("New group (a/b nests it)".to_string(), true),
         Prompt::Move { .. } => ("Move to group".to_string(), true),
@@ -1367,7 +1372,7 @@ mod tests {
         let help = render(&mut app, 140, 40);
         assert!(help.contains("any key closes"));
         // the longest description wraps instead of being cut off at the border
-        assert!(help.contains("not empty)"), "{help}");
+        assert!(help.contains("always asks)"), "{help}");
     }
 
     fn strip(step: u64) -> String {
