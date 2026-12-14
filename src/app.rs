@@ -82,6 +82,7 @@ pub enum Effect {
     Attach(String),
     Start {
         dir: String,
+        name: String,
         task: String,
         group: Option<String>,
     },
@@ -456,7 +457,13 @@ impl App {
             return Effect::Quit;
         }
         if self.input.is_some() {
-            return self.input_key(key.code, ctrl);
+            // Shift+Enter needs the keyboard protocol; Alt+Enter and Ctrl+J work everywhere
+            let newline = (key.code == KeyCode::Enter
+                && key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
+                || (ctrl && key.code == KeyCode::Char('j'));
+            return self.input_key(key.code, ctrl, newline);
         }
         if std::mem::take(&mut self.help) {
             return Effect::None;
@@ -778,8 +785,19 @@ impl App {
     /// Pasted text only ever goes into a prompt, so it cannot trigger commands.
     pub fn paste(&mut self, text: &str) {
         if let Some(input) = &mut self.input {
-            let line = text.trim_end().replace(['\r', '\n', '\t'], " ");
-            input.text.extend(line.chars().filter(|c| !c.is_control()));
+            let text = text.trim_end().replace("\r\n", "\n");
+            // the task keeps its line breaks; one-line prompts get spaces
+            let keep = if matches!(input.prompt, Prompt::Task { .. }) {
+                '\n'
+            } else {
+                ' '
+            };
+            let text = text
+                .replace(['\r', '\n'], &keep.to_string())
+                .replace('\t', " ");
+            input
+                .text
+                .extend(text.chars().filter(|c| *c == '\n' || !c.is_control()));
         }
     }
 
@@ -795,7 +813,7 @@ impl App {
     }
 
     // shortcut: edits at the end of the line only; add a cursor if long tasks hurt
-    fn input_key(&mut self, code: KeyCode, ctrl: bool) -> Effect {
+    fn input_key(&mut self, code: KeyCode, ctrl: bool, newline: bool) -> Effect {
         if let Some(Input {
             prompt: Prompt::Remove { .. } | Prompt::DeleteGroup { .. },
             ..
@@ -827,7 +845,9 @@ impl App {
         let Some(input) = &mut self.input else {
             return Effect::None;
         };
+        let multiline = matches!(input.prompt, Prompt::Task { .. });
         match code {
+            _ if newline && multiline => input.text.push('\n'),
             KeyCode::Esc => self.input = None,
             KeyCode::Enter => return self.submit(),
             KeyCode::Backspace => {
@@ -899,8 +919,11 @@ impl App {
         match prompt {
             Prompt::Task { dir, group } => {
                 self.message = "Starting…".into();
+                // the first line names the session, the whole text is the task
+                let name = cap(text.lines().next().unwrap_or("").trim(), NAME_CHARS);
                 return Effect::Start {
                     dir,
+                    name,
                     task: text.into(),
                     group,
                 };
@@ -1199,7 +1222,8 @@ mod tests {
             press(&mut app, KeyCode::Enter),
             Effect::Start {
                 dir: dir.to_string_lossy().into_owned(),
-                task: "fix the bug".into(),
+                name: "fix".into(),
+                task: "fix\nthe bug".into(),
                 group: None,
             }
         );
@@ -1219,13 +1243,17 @@ mod tests {
         move_to(&mut app, "Work");
         press(&mut app, KeyCode::Up); // Work header
         chr(&mut app, 'i');
+        app.paste("Login fix");
+        let shift = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(app.key(shift), Effect::None);
         app.paste("do it");
         let effect = press(&mut app, KeyCode::Enter);
         assert_eq!(
             effect,
             Effect::Start {
                 dir: norm("."),
-                task: "do it".into(),
+                name: "Login fix".into(),
+                task: "Login fix\ndo it".into(),
                 group: Some("Work".into())
             }
         );

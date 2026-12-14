@@ -284,8 +284,8 @@ pub fn poll_cli(tx: Sender<Msg>) {
 }
 
 /// Starts a background session and returns the CLI's "backgrounded · <id>".
-pub fn start(dir: &str, task: &str) -> Result<String, String> {
-    let out = claude(&["--bg", "--", task], Some(dir))?;
+pub fn start(dir: &str, name: &str, task: &str) -> Result<String, String> {
+    let out = claude(&["--bg", "--name", name, "--", task], Some(dir))?;
     // command hints follow the id
     Ok(plain(&out).split(' ').take(3).collect::<Vec<_>>().join(" "))
 }

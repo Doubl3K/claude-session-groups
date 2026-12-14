@@ -21,7 +21,8 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal;
@@ -31,6 +32,10 @@ use ratatui::widgets::ListState;
 use app::{App, Effect};
 use attach::Dock;
 use data::{Msg, PreviewJob};
+
+/// Lets Shift+Enter reach the task prompt; terminals without the protocol ignore it.
+const KEYS: PushKeyboardEnhancementFlags =
+    PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
 
 fn main() -> ExitCode {
     let path = config::config_path();
@@ -43,10 +48,15 @@ fn main() -> ExitCode {
     };
     let result = ratatui::try_init().and_then(|mut terminal| {
         // the mouse is reported so that hovering a blinking row can stop it
-        execute!(stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+        execute!(stdout(), EnableBracketedPaste, EnableMouseCapture, KEYS)?;
         run(&mut terminal, app)
     });
-    let _ = execute!(stdout(), DisableBracketedPaste, DisableMouseCapture);
+    let _ = execute!(
+        stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        PopKeyboardEnhancementFlags
+    );
     ratatui::restore();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -174,10 +184,15 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                     let _ = tx.send(Msg::Removed { key, name, result });
                 });
             }
-            Effect::Start { dir, task, group } => {
+            Effect::Start {
+                dir,
+                name,
+                task,
+                group,
+            } => {
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    let result = data::start(&dir, &task);
+                    let result = data::start(&dir, &name, &task);
                     let _ = tx.send(Msg::Started { group, result });
                 });
             }
@@ -220,9 +235,15 @@ fn settle_dock(app: &mut App) -> bool {
 /// alternate screen stay on, so the terminal behind the dashboard is never shown:
 /// `attach` reads the keys itself so it can catch ← (see its module docs).
 fn attach(terminal: &mut DefaultTerminal, id: &str) -> io::Result<String> {
-    execute!(stdout(), DisableBracketedPaste, DisableMouseCapture, Show)?;
+    execute!(
+        stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        PopKeyboardEnhancementFlags,
+        Show
+    )?;
     let result = attach::run(id);
-    execute!(stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+    execute!(stdout(), EnableBracketedPaste, EnableMouseCapture, KEYS)?;
     terminal.clear()?;
     Ok(result.unwrap_or_else(|e| format!("attach failed: {e}")))
 }

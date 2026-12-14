@@ -182,10 +182,17 @@ fn draw_at(frame: &mut Frame, app: &App, rows: &[Row], list: &mut ListState, now
     set_theme(&app.config.theme);
     let area = frame.area();
     // a text prompt gets its own line above the status bar, like Claude Code's input
-    let typing = app.input.as_ref().is_some_and(|i| !is_confirm(&i.prompt));
+    let typing = match &app.input {
+        Some(Input {
+            prompt: Prompt::Task { .. },
+            text,
+        }) => task_height(text, area),
+        Some(i) => u16::from(!is_confirm(&i.prompt)),
+        None => 0,
+    };
     let [body, line, status] = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(u16::from(typing)),
+        Constraint::Length(typing),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -1157,6 +1164,103 @@ fn draw_settings(frame: &mut Frame, app: &App, tab: Tab, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
+/// The task text cut into screen rows of `room` characters; true marks the first
+/// line, which names the session. The cursor gets a fresh row when the last is full.
+fn task_lines(text: &str, room: usize) -> Vec<(String, bool)> {
+    let room = room.max(1);
+    // shortcut: counts characters, not display width; wide glyphs may overflow
+    let mut lines: Vec<(String, bool)> = Vec::new();
+    for (i, line) in text.split('\n').enumerate() {
+        let mut row: Vec<char> = Vec::new();
+        for c in line.chars() {
+            if row.len() == room {
+                // break after the last space; a word longer than the row is cut
+                let at = row.iter().rposition(|c| *c == ' ').map_or(room, |p| p + 1);
+                let rest = row.split_off(at);
+                lines.push((row.into_iter().collect(), i == 0));
+                row = rest;
+            }
+            row.push(c);
+        }
+        lines.push((row.into_iter().collect(), i == 0));
+    }
+    if lines.last().is_some_and(|(l, _)| l.chars().count() == room) {
+        lines.push((String::new(), false));
+    }
+    lines
+}
+
+/// Rows the task input takes: its text between two rules, at most half the screen.
+fn task_height(text: &str, area: Rect) -> u16 {
+    let rows = task_lines(text, usize::from(area.width.saturating_sub(2))).len() as u16;
+    (rows + 2).min(area.height / 2).max(3)
+}
+
+/// The task for a new session, drawn like Claude Code's own input: full width at the
+/// bottom between two rules, `❯` in front, growing upward. The first line is the
+/// session's name (bold); Shift+Enter starts a new line.
+fn draw_task(frame: &mut Frame, title: &str, text: &str, area: Rect) {
+    let rule = Style::new().fg(CYAN());
+    let [top, body, bottom] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let lines = task_lines(text, usize::from(area.width.saturating_sub(2)));
+    // keep the end in view when the task is taller than the room
+    let skip = lines.len().saturating_sub(usize::from(body.height));
+    let shown: Vec<Line> = lines
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .map(|(i, (l, name))| {
+            let lead = if i == 0 { "❯ " } else { "  " };
+            let style = match name {
+                true => Style::new().fg(FG()).bold(),
+                false => Style::new().fg(FG()),
+            };
+            Line::from(vec![
+                Span::styled(lead, Style::new().fg(CYAN()).bold()),
+                Span::styled(l.clone(), style),
+            ])
+        })
+        .collect();
+    let hint = " Enter start · Shift+Enter new line · Esc cancel ";
+    let width = usize::from(area.width);
+    let head = format!("── {title} ");
+    let head_w = Line::from(head.as_str()).width();
+    // the hint gives way to a long folder path
+    let hint = if head_w + Line::from(hint).width() + 2 <= width {
+        hint
+    } else {
+        ""
+    };
+    let fill = width.saturating_sub(head_w + Line::from(hint).width());
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(head, rule.bold()),
+            Span::styled("─".repeat(fill), rule),
+            Span::styled(hint, Style::new().fg(FAINT())),
+        ]),
+        top,
+    );
+    frame.render_widget(Span::styled("─".repeat(width), rule), bottom);
+    if text.is_empty() {
+        let placeholder = Line::from(vec![
+            Span::styled("❯ ", Style::new().fg(CYAN()).bold()),
+            Span::styled("First line names the session", Style::new().fg(FAINT())),
+        ]);
+        frame.render_widget(placeholder, body);
+    } else {
+        frame.render_widget(Paragraph::new(shown), body);
+    }
+    let end = lines.last().map_or(0, |(l, _)| l.chars().count()) as u16;
+    let row = (lines.len() - 1 - skip) as u16;
+    frame.set_cursor_position((body.x + 2 + end, body.y + row));
+}
+
 /// The question before a session is removed or a group with content is deleted.
 fn draw_confirm(
     frame: &mut Frame,
@@ -1223,10 +1327,13 @@ fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area:
         Prompt::Describe { .. } => ("Description".to_string(), false),
         Prompt::DescribeGroup { group } => (format!("Description of {group}"), false),
         Prompt::StartDir => ("Directory for the new session".to_string(), true),
-        Prompt::Task { dir, group } => match group {
-            Some(g) => (format!("New session in {g} · {}", short(dir)), false),
-            None => (format!("Task in {}", short(dir)), false),
-        },
+        Prompt::Task { dir, group } => {
+            let title = match group {
+                Some(g) => format!("New session in {g} · {}", short(dir)),
+                None => format!("New session · {}", short(dir)),
+            };
+            return draw_task(frame, &title, &input.text, line);
+        }
     };
     let hint = if completes {
         " Tab complete · Enter ok · Esc cancel "
@@ -1337,6 +1444,35 @@ mod tests {
             .collect();
         app.receive(Msg::Files(sessions));
         app
+    }
+
+    #[test]
+    fn task_wraps_between_words() {
+        let rows: Vec<String> = task_lines("fix the login page\nnow", 10)
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(rows, ["fix the ", "login page", "now"]);
+        // a word longer than the row is cut
+        assert_eq!(task_lines("abcdefghijkl", 5)[0].0, "abcde");
+    }
+
+    #[test]
+    fn task_prompt_sits_at_the_bottom_like_claude() {
+        let mut app = sample();
+        app.key(KeyEvent::from(KeyCode::Char('i')));
+        app.paste("Login fix\nmake the magic link work");
+        let screen = render(&mut app, 100, 20);
+        let rows: Vec<&str> = screen.lines().collect();
+        // rule, two text rows, rule, then the status line
+        let n = rows.len();
+        assert!(rows[n - 5].starts_with("\"── New session"), "{screen}");
+        assert!(rows[n - 4].starts_with("\"❯ Login fix"), "{screen}");
+        assert!(
+            rows[n - 3].starts_with("\"  make the magic link work"),
+            "{screen}"
+        );
+        assert!(rows[n - 2].starts_with("\"────"), "{screen}");
     }
 
     fn render(app: &mut App, width: u16, height: u16) -> String {
