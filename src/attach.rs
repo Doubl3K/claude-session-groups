@@ -29,6 +29,10 @@ const POLL: Duration = Duration::from_millis(100);
 // shortcut: a sequence split across two reads slips through and flashes once; Claude
 // writes its exit in one go, so buffer the tail if that ever shows up
 const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
+/// The dashboard is already on the alternate screen, so Claude's own enter is a repeat.
+/// Windows Terminal answers a repeat by redrawing at the old size after every resize
+/// (microsoft/terminal#20820), so the host drops it.
+const ENTER_ALT_SCREEN: &[u8] = b"\x1b[?1049h";
 /// Undo what a session that was cut short may have left on the terminal.
 const RESET: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h";
 
@@ -84,10 +88,12 @@ fn host(program: &str, args: &[&str]) -> io::Result<String> {
                 }
                 screen.lock().unwrap().process(&buf[..n]);
                 let shown = without(&buf[..n], LEAVE_ALT_SCREEN);
+                let left_now = shown.len() != n;
+                let shown = without(&shown, ENTER_ALT_SCREEN);
                 if out.write_all(&shown).and_then(|()| out.flush()).is_err() {
                     break;
                 }
-                if shown.len() != n {
+                if left_now {
                     // It has drawn its goodbye. Claude then takes ~0.5s to really
                     // exit, which the dashboard must not wait for.
                     left.store(true, Ordering::Relaxed);
@@ -467,6 +473,7 @@ mod tests {
         assert_eq!(without(b"", LEAVE_ALT_SCREEN), b"");
         let twice = b"a\x1b[?1049lb\x1b[?1049lc";
         assert_eq!(without(twice, LEAVE_ALT_SCREEN), b"abc");
+        assert_eq!(without(b"\x1b[?1049h\x1b[2J", ENTER_ALT_SCREEN), b"\x1b[2J");
     }
 
     #[test]
