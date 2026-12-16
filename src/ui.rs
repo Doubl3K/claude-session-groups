@@ -148,6 +148,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Enter  Space  →", "Open a session · fold a group"),
     ("n", "New group; a/b puts b inside a, Tab completes"),
     ("m", "Move the session into a group"),
+    ("Mouse drag", "Onto a group: into it · left edge: above it"),
     ("J  K", "Move the group down · up"),
     ("x", "Archive session · delete group (always asks)"),
     ("a  A", "Archive · restore the group · show the archive"),
@@ -380,6 +381,19 @@ fn draw_list(
     // The cursor row is coloured by `line`, not by the list: the list would paint over
     // the flash of a row that is both selected and waiting.
     frame.render_stateful_widget(List::new(items), inner, list);
+    // the row a dragged one would land on: inside it, or a line above it
+    if let Some((i, above)) = app.drag.as_ref().and_then(|d| d.to)
+        && let Some(y) = i.checked_sub(list.offset()).filter(|&y| y < usize::from(inner.height))
+    {
+        // a line between rows is the underline of the row before
+        let (y, look) = match (above, y.checked_sub(1)) {
+            (true, Some(prev)) => (prev, Style::new().fg(BLUE()).underlined()),
+            (true, None) => (y, Style::new().fg(BLUE()).bold()),
+            (false, _) => (y, Style::new().add_modifier(Modifier::REVERSED)),
+        };
+        let row = Rect::new(inner.x, inner.y + y as u16, inner.width, 1);
+        frame.buffer_mut().set_style(row, look);
+    }
     if rows.len() > usize::from(inner.height) {
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -1295,7 +1309,10 @@ fn draw_confirm(
 }
 
 fn is_confirm(prompt: &Prompt) -> bool {
-    matches!(prompt, Prompt::Remove { .. } | Prompt::DeleteGroup { .. })
+    matches!(
+        prompt,
+        Prompt::Remove { .. } | Prompt::DeleteGroup { .. } | Prompt::ArchiveGroup { .. }
+    )
 }
 
 fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area: Rect, line: Rect) {
@@ -1319,6 +1336,11 @@ fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area:
             };
             let footer = " y yes · n no · d don't ask again ";
             return draw_confirm(frame, "Delete group", group, &detail, footer, area);
+        }
+        Prompt::ArchiveGroup { group } => {
+            let detail = "It leaves the main list; Shift+A shows the archive, a restores it.";
+            let footer = " y confirm · any other key cancels ";
+            return draw_confirm(frame, "Archive group", group, detail, footer, area);
         }
         Prompt::NewGroup => ("New group (a/b nests it)".to_string(), true),
         Prompt::Move { .. } => ("Move to group".to_string(), true),

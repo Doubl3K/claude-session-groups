@@ -33,6 +33,19 @@ impl Row {
     }
 }
 
+/// A row picked up with the mouse.
+pub struct Drag {
+    from: (String, Option<String>),
+    /// The row it is over, and whether a group would go above it instead of inside.
+    pub to: Option<(usize, bool)>,
+}
+
+/// What letting go of a dragged row does.
+enum Drop {
+    Session { key: String, group: String },
+    Group { from: String, to: String, before: Option<String> },
+}
+
 pub enum Prompt {
     NewGroup,
     StartDir,
@@ -61,6 +74,10 @@ pub enum Prompt {
         key: String,
         id: String,
         name: String,
+    },
+    /// Archiving a group; `y` archives, anything else cancels.
+    ArchiveGroup {
+        group: String,
     },
     /// Deleting a group; `y` deletes, `d` deletes and stops asking, anything else cancels.
     DeleteGroup {
@@ -182,6 +199,7 @@ pub struct App {
     /// The session opened inside the info pane, and whether the keys go to it.
     pub dock: Option<crate::attach::Dock>,
     pub dock_focus: bool,
+    pub drag: Option<Drag>,
 }
 
 impl App {
@@ -212,6 +230,7 @@ impl App {
             index: 0,
             dock: None,
             dock_focus: false,
+            drag: None,
         }
     }
 
@@ -362,6 +381,136 @@ impl App {
             return false;
         };
         self.attention.remove(&s.key).is_some()
+    }
+
+    /// The left button went down on row `index`: select it and pick it up.
+    pub fn mouse_down(&mut self, rows: &[Row], index: Option<usize>) {
+        self.drag = None;
+        if self.input.is_some() || self.help || self.settings.is_some() {
+            return;
+        }
+        if let Some(i) = index.filter(|&i| i < rows.len()) {
+            self.select(rows, i);
+            self.drag = Some(Drag {
+                from: rows[i].id(),
+                to: None,
+            });
+        }
+    }
+
+    /// The dragged row is over row `index`; `left` when the pointer is at the left
+    /// edge, where a group goes above a header instead of inside it. True when the
+    /// target changed, so it is redrawn.
+    pub fn mouse_drag(&mut self, rows: &[Row], index: Option<usize>, left: bool) -> bool {
+        let Some(drag) = &self.drag else {
+            return false;
+        };
+        let to = index.and_then(|i| {
+            let row = rows.get(i)?;
+            Some((i, left && drag.from.1.is_none() && row.session.is_none()))
+        });
+        if to == drag.to {
+            return false;
+        }
+        let plan = to.map(|(i, above)| self.plan(&drag.from, &rows[i], above));
+        self.message = match plan {
+            Some(Ok(drop)) => format!("Drop: {}", describe(&drop)),
+            Some(Err(why)) => why,
+            None => String::new(),
+        };
+        if let Some(drag) = &mut self.drag {
+            drag.to = to;
+        }
+        true
+    }
+
+    /// The button came up: move what was dragged to where it is.
+    pub fn mouse_up(&mut self, rows: &[Row]) {
+        let Some(Drag {
+            from,
+            to: Some((i, above)),
+        }) = self.drag.take()
+        else {
+            return;
+        };
+        let Some(target) = rows.get(i) else {
+            return;
+        };
+        match self.plan(&from, target, above) {
+            Ok(drop) => {
+                self.message = format!("Moved: {}", describe(&drop));
+                self.apply(drop);
+            }
+            Err(why) => self.message = why,
+        }
+    }
+
+    /// What dropping `from` on `target` would do; an empty error means nothing.
+    fn plan(&self, from: &(String, Option<String>), target: &Row, above: bool) -> Result<Drop, String> {
+        let (group, key) = from;
+        let t = &target.group;
+        if let Some(key) = key {
+            if t == group {
+                return Err(String::new());
+            }
+            return Ok(Drop::Session {
+                key: key.clone(),
+                group: t.clone(),
+            });
+        }
+        if group == UNGROUPED {
+            return Err("Ungrouped is not a group, so it cannot be moved.".into());
+        }
+        let parent = |g: &str| g.rsplit_once('/').map(|(p, _)| p.to_string());
+        let (new_parent, before) = if above && t != UNGROUPED {
+            (parent(t), Some(t.clone()))
+        } else if t == UNGROUPED {
+            (None, None)
+        } else {
+            (Some(t.clone()), None)
+        };
+        if before.as_ref() == Some(group) {
+            return Err(String::new());
+        }
+        if new_parent.as_deref().is_some_and(|p| under(p, group)) {
+            return Err(format!("{group} cannot go inside itself."));
+        }
+        let name = group.rsplit('/').next().unwrap_or(group);
+        let to = new_parent.map_or_else(|| name.to_string(), |p| format!("{p}/{name}"));
+        if to != *group && self.config.groups.contains(&to) {
+            return Err(format!("{to} already exists."));
+        }
+        if to == *group && before.is_none() {
+            return Err(String::new());
+        }
+        Ok(Drop::Group {
+            from: group.clone(),
+            to,
+            before,
+        })
+    }
+
+    fn apply(&mut self, drop: Drop) {
+        match drop {
+            Drop::Session { key, group } => self.assign(key, group),
+            Drop::Group { from, to, before } => {
+                self.change(|c| move_group(c, &from, &to, before.as_deref()));
+                self.cursor = Some((to, None));
+            }
+        }
+    }
+
+    /// Puts the session in `group`, made if missing; Ungrouped takes it out of all.
+    fn assign(&mut self, key: String, group: String) {
+        self.change(|c| {
+            if group == UNGROUPED {
+                c.assign.remove(&key);
+            } else {
+                add_group(c, &group);
+                c.assign.insert(key.clone(), group.clone());
+            }
+        });
+        self.cursor = Some((group, Some(key)));
     }
 
     /// Something on screen moves by itself: a working session, a flashing row or a
@@ -541,21 +690,19 @@ impl App {
                 Some(Row { group, .. }) if group == UNGROUPED => {
                     self.message = "Ungrouped is not a group, so it cannot be archived.".into();
                 }
-                Some(Row { group, .. }) => {
-                    let to_archive = !self.archive;
-                    self.message = if to_archive {
-                        format!("Archived {group}. Shift+A shows the archive.")
-                    } else {
-                        format!("Restored {group} to the main list.")
-                    };
-                    self.change(|c| {
-                        if to_archive {
-                            config::set(&mut c.archived, group, true);
-                        } else {
-                            // a group in an archived one comes back with all of it
-                            c.archived.retain(|a| !under(group, a));
-                        }
+                // archiving hides the whole group, so it asks first
+                Some(Row { group, .. }) if !self.archive => {
+                    self.input = Some(Input {
+                        prompt: Prompt::ArchiveGroup {
+                            group: group.clone(),
+                        },
+                        text: String::new(),
                     });
+                }
+                Some(Row { group, .. }) => {
+                    self.message = format!("Restored {group} to the main list.");
+                    // a group in an archived one comes back with all of it
+                    self.change(|c| c.archived.retain(|a| !under(group, a)));
                 }
                 None => {}
             },
@@ -815,7 +962,7 @@ impl App {
     // shortcut: edits at the end of the line only; add a cursor if long tasks hurt
     fn input_key(&mut self, code: KeyCode, ctrl: bool, newline: bool) -> Effect {
         if let Some(Input {
-            prompt: Prompt::Remove { .. } | Prompt::DeleteGroup { .. },
+            prompt: Prompt::Remove { .. } | Prompt::DeleteGroup { .. } | Prompt::ArchiveGroup { .. },
             ..
         }) = &self.input
         {
@@ -882,6 +1029,11 @@ impl App {
                 self.delete_group(&group);
                 return Effect::None;
             }
+            Prompt::ArchiveGroup { group } => {
+                self.message = format!("Archived {group}. Shift+A shows the archive.");
+                self.change(|c| config::set(&mut c.archived, &group, true));
+                return Effect::None;
+            }
             Prompt::Rename { key } => {
                 self.change(|c| match text {
                     "" => drop(c.names.remove(&key)),
@@ -933,7 +1085,12 @@ impl App {
                 if group.is_empty() {
                     return Effect::None;
                 }
-                if group == UNGROUPED || self.config.groups.contains(&group) {
+                if self.config.groups.contains(&group)
+                    && archived_in(&self.config.archived, &group)
+                {
+                    self.message =
+                        format!("{group} already exists in the archive: Shift+A shows it.");
+                } else if group == UNGROUPED || self.config.groups.contains(&group) {
                     self.message = format!("{group} already exists.");
                 } else {
                     self.change(|c| add_group(c, &group));
@@ -945,15 +1102,7 @@ impl App {
                 if group.is_empty() {
                     return Effect::None;
                 }
-                self.change(|c| {
-                    if group == UNGROUPED {
-                        c.assign.remove(&key);
-                    } else {
-                        add_group(c, &group);
-                        c.assign.insert(key.clone(), group.clone());
-                    }
-                });
-                self.cursor = Some((group, Some(key)));
+                self.assign(key, group);
             }
             Prompt::StartDir => {
                 let dir = norm(text);
@@ -969,6 +1118,7 @@ impl App {
             // handled above
             Prompt::Remove { .. }
             | Prompt::DeleteGroup { .. }
+            | Prompt::ArchiveGroup { .. }
             | Prompt::Rename { .. }
             | Prompt::Tags { .. }
             | Prompt::Describe { .. }
@@ -1067,6 +1217,38 @@ fn add_group(config: &mut Config, group: &str) {
             config.groups.push(path.clone());
         }
         config.collapsed.retain(|c| *c != path); // so the new group is in sight
+    }
+}
+
+/// Moves group `from` and everything in it to the path `to`, placed just before group
+/// `before` or else last. Sessions, notes, folds and the archive follow it.
+fn move_group(c: &mut Config, from: &str, to: &str, before: Option<&str>) {
+    let rename = |g: &str| under(g, from).then(|| format!("{to}{}", &g[from.len()..]));
+    let (moved, mut rest): (Vec<String>, Vec<String>) =
+        c.groups.drain(..).partition(|g| under(g, from));
+    let at = before
+        .and_then(|b| rest.iter().position(|g| g == b))
+        .unwrap_or(rest.len());
+    rest.splice(at..at, moved.iter().filter_map(|g| rename(g)));
+    c.groups = rest;
+    for g in c.assign.values_mut().chain(&mut c.collapsed).chain(&mut c.archived) {
+        if let Some(new) = rename(g) {
+            *g = new;
+        }
+    }
+    c.group_notes = std::mem::take(&mut c.group_notes)
+        .into_iter()
+        .map(|(g, note)| (rename(&g).unwrap_or(g), note))
+        .collect();
+}
+
+/// The status line text for a drop.
+fn describe(drop: &Drop) -> String {
+    match drop {
+        Drop::Session { group, .. } if group == UNGROUPED => "session to Ungrouped".into(),
+        Drop::Session { group, .. } => format!("session into {group}"),
+        Drop::Group { to, before: Some(b), .. } => format!("{to} above {b}"),
+        Drop::Group { from, to, .. } => format!("{from} → {to}"),
     }
 }
 
@@ -1180,6 +1362,44 @@ mod tests {
         let mut app = App::new(dir.join("config.json"), Config::default());
         app.receive(Msg::Files(sessions));
         (app, dir)
+    }
+
+    /// Drags row `from` onto row `to` and lets go.
+    fn drag(app: &mut App, from: usize, to: usize, left: bool) {
+        let rows = app.rows();
+        app.mouse_down(&rows, Some(from));
+        app.mouse_drag(&rows, Some(to), left);
+        app.mouse_up(&rows);
+    }
+
+    #[test]
+    fn drags_sessions_and_groups() {
+        let (mut app, dir) = app("drag", vec![session("s1", "done"), session("s2", "done")]);
+        app.change(|c| {
+            c.groups = vec!["A".into(), "B".into(), "B/C".into()];
+            c.assign.insert("s1".into(), "B/C".into());
+            c.group_notes.insert("B/C".into(), "note".into());
+        });
+        assert_eq!(layout(&mut app), ["[A]", "[B]", "[B/C]", "s1", "[Ungrouped]", "s2"]);
+        // a session onto a header goes into that group
+        drag(&mut app, 5, 0, false);
+        assert_eq!(layout(&mut app), ["[A]", "s2", "[B]", "[B/C]", "s1"]);
+        // a group onto a header goes inside it, with its sessions and notes
+        drag(&mut app, 3, 0, false);
+        assert_eq!(layout(&mut app), ["[A]", "s2", "[A/C]", "s1", "[B]"]);
+        assert_eq!(app.config.group_notes["A/C"], "note");
+        // at the left edge, above a header: a sibling of it, in front
+        drag(&mut app, 2, 0, true);
+        assert_eq!(layout(&mut app), ["[C]", "s1", "[A]", "s2", "[B]"]);
+        // a group never goes inside itself; a click moves nothing
+        drag(&mut app, 2, 3, false);
+        assert!(app.message.contains("inside itself"), "{}", app.message);
+        drag(&mut app, 1, 1, false);
+        assert_eq!(layout(&mut app), ["[C]", "s1", "[A]", "s2", "[B]"]);
+        // the whole group goes back inside
+        drag(&mut app, 0, 2, false);
+        assert_eq!(layout(&mut app), ["[A]", "s2", "[A/C]", "s1", "[B]"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn layout(app: &mut App) -> Vec<String> {
@@ -1635,6 +1855,10 @@ mod tests {
         assert_eq!(layout(&mut app), ["[Work]", "a", "[Ungrouped]", "b"]);
 
         chr(&mut app, 'a'); // the cursor is on a session of Work: its group goes
+        chr(&mut app, 'q'); // any other key cancels
+        assert!(app.config.archived.is_empty() && app.input.is_none());
+        chr(&mut app, 'a');
+        chr(&mut app, 'y');
         assert_eq!(layout(&mut app), ["[Ungrouped]", "b"]);
         assert_eq!(app.config.archived, ["Work"]);
         assert!(app.message.contains("Archived Work"));
@@ -1685,6 +1909,7 @@ mod tests {
         // deleting an archived group forgets that it was archived
         make_group(&mut app, "Old");
         chr(&mut app, 'a');
+        chr(&mut app, 'y');
         assert_eq!(app.config.archived, ["Old"]);
         chr(&mut app, 'A');
         chr(&mut app, 'x');
@@ -1702,6 +1927,7 @@ mod tests {
         assert_eq!(layout(&mut app), ["[A]", "[B]", "[C]"]);
         press(&mut app, KeyCode::Up); // B
         chr(&mut app, 'a'); // archive B
+        chr(&mut app, 'y');
         assert_eq!(layout(&mut app), ["[A]", "[C]"]);
 
         press(&mut app, KeyCode::Down); // C

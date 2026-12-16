@@ -21,7 +21,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyboardEnhancementFlags, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
@@ -121,15 +121,39 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
             continue;
         }
         let event = event::read()?;
-        if let Event::Mouse(mouse) = &event
-            && mouse.kind == MouseEventKind::Moved
-        {
-            // a mouse that moves sends many events; redraw only when one matters
+        if let Event::Mouse(mouse) = &event {
+            let at = ui::row_at(rows_area, list.offset(), mouse.column, mouse.row);
+            // the left quarter of a group header: a dragged group goes above it
+            let left = mouse.column < rows_area.x + rows_area.width / 4;
             let rows = app.rows();
-            if let Some(i) = ui::row_at(rows_area, list.offset(), mouse.column, mouse.row) {
-                dirty |= app.hover(&rows, i);
+            let handled = match mouse.kind {
+                // a mouse that moves sends many events; redraw only when one matters
+                MouseEventKind::Moved => {
+                    if let Some(i) = at {
+                        dirty |= app.hover(&rows, i);
+                    }
+                    true
+                }
+                _ if app.dock_focus => false,
+                MouseEventKind::Down(MouseButton::Left) => {
+                    app.mouse_down(&rows, at);
+                    dirty = true;
+                    true
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    dirty |= app.mouse_drag(&rows, at, left);
+                    true
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    app.mouse_up(&rows);
+                    dirty = true;
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                continue;
             }
-            continue;
         }
         dirty = true;
         if app.dock_focus {
