@@ -46,7 +46,8 @@ only match sessions that exist on both.
 
 Inside an opened session, **←** on an empty prompt (or **Ctrl+Z**) returns to this
 dashboard instead of Claude's own agent view. With text in the prompt, ← still moves
-the cursor. Opening a stopped session starts it again.
+the cursor; **Shift+Esc** returns even then (needs a terminal that reports Shift on
+Esc). Opening a stopped session starts it again.
 
 With **p** on, Enter or → shows the session live in the info pane and the keys go to it
 (the pane border turns blue). ← on an empty prompt or Ctrl+Z gives the keys back to the

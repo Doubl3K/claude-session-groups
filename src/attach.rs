@@ -131,7 +131,8 @@ fn host(program: &str, args: &[&str]) -> io::Result<String> {
             continue;
         }
         let chunk = &input[..n];
-        let detach = is_left(chunk) && prompt_is_empty(&screen.lock().unwrap());
+        let detach =
+            is_shift_esc(chunk) || (is_left(chunk) && prompt_is_empty(&screen.lock().unwrap()));
         let sent = if detach {
             writer.write_all(&[CTRL_Z])
         } else {
@@ -269,12 +270,13 @@ impl Dock {
         format!("attach failed: {}", last_line(self.screen().screen()))
     }
 
-    /// Passes a key to the session. False means "leave": ← on an empty prompt, or
-    /// Ctrl+Z, hands the keys back to the dashboard and the session stays shown.
+    /// Passes a key to the session. False means "leave": ← on an empty prompt, Ctrl+Z
+    /// or Shift+Esc hands the keys back to the dashboard and the session stays shown.
     pub fn key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let plain_left = key.code == KeyCode::Left && key.modifiers.is_empty();
         if (ctrl && key.code == KeyCode::Char('z'))
+            || (key.code == KeyCode::Esc && key.modifiers == KeyModifiers::SHIFT)
             || (plain_left && prompt_is_empty(&self.screen()))
         {
             return false;
@@ -389,6 +391,22 @@ fn is_left(bytes: &[u8]) -> bool {
     matches!(bytes, b"\x1b[D" | b"\x1bOD" | b"\x1b[1;1D")
 }
 
+/// Shift+Esc: leave even with text typed. Plain Esc and Shift+Esc are the same byte
+/// unless the terminal reports modifiers: Claude turns on the kitty keyboard protocol,
+/// so Windows Terminal sends `ESC[27;<1+mods>u`, Caps/Num Lock included (Shift + Num
+/// Lock is 130).
+fn is_shift_esc(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"\x1b[27;").and_then(|r| r.strip_suffix(b"u")) else {
+        return false;
+    };
+    let mods = rest.split(|&b| b == b':').next().unwrap_or_default();
+    let Some(mods) = std::str::from_utf8(mods).ok().and_then(|m| m.parse::<u16>().ok()) else {
+        return false;
+    };
+    // drop Caps Lock (64) and Num Lock (128); what is left must be Shift alone
+    mods.checked_sub(1).is_some_and(|m| m & 0x3f == 1)
+}
+
 /// True when the input box has nothing typed, which is when Claude would take ← as
 /// "go to agent view". The input row is the last one that starts with the prompt mark;
 /// the footer hint "← …" is only shown with an empty prompt too.
@@ -479,6 +497,10 @@ mod tests {
     #[test]
     fn only_a_plain_left_arrow_counts() {
         assert!(is_left(b"\x1b[D") && is_left(b"\x1bOD"));
+        assert!(is_shift_esc(b"\x1b[27;2u") && is_shift_esc(b"\x1b[27;130u"));
+        assert!(is_shift_esc(b"\x1b[27;66:1u"));
+        assert!(!is_shift_esc(b"\x1b") && !is_shift_esc(b"\x1b[27u"));
+        assert!(!is_shift_esc(b"\x1b[27;129u") && !is_shift_esc(b"\x1b[27;6u"));
         assert!(!is_left(b"\x1b[C") && !is_left(b"\x1b[1;2D") && !is_left(b"d"));
         assert!(
             !is_left(b"\x1b[D\x1b[D"),

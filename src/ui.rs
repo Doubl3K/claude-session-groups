@@ -171,6 +171,7 @@ const KEYS: &[(&str, &str)] = &[
     ("?", "This list"),
     ("q", "Quit"),
     ("← Ctrl+Z", "In a session: back here"),
+    ("Shift+Esc", "In a session: back here, keep typed text"),
 ];
 
 /// Draws everything and returns the rectangle the session rows occupy, which the
