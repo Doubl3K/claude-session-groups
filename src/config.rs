@@ -55,6 +55,9 @@ pub struct Config {
     /// Pull, build and install new versions of the default branch in the background.
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// Show the Active section: sessions used in the last hour, on top.
+    #[serde(default = "yes")]
+    pub active: bool,
     /// Keys this version does not know are written back untouched.
     #[serde(flatten)]
     pub other: Map<String, Value>,

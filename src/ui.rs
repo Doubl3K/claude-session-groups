@@ -14,7 +14,9 @@ use ratatui::widgets::{
     ScrollbarOrientation, ScrollbarState,
 };
 
-use crate::app::{App, Input, Kind, Prompt, Row, TOASTS_SHOWN, Tab, UNGROUPED, on_off};
+use crate::app::{
+    ACTIVE, App, Input, Kind, Prompt, Row, TOASTS_SHOWN, Tab, UNGROUPED, not_a_group, on_off,
+};
 use crate::attach::Dock;
 use crate::config::short;
 use crate::data::{Message, PREVIEW_MESSAGES, Role, Session, label, now_ms};
@@ -154,6 +156,8 @@ const KEYS: &[(&str, &str)] = &[
     ("a  A", "Archive · restore the group · show the archive"),
     ("Ctrl+H  ⌫", "Hide the session"),
     ("H", "Show all hidden sessions"),
+    ("z", "Fold all groups but Active · open them again"),
+    ("w", "Show · hide Active: sessions of the last hour, on top"),
     (
         "r  t  e",
         "Rename · tag · describe the session (e: group too)",
@@ -384,7 +388,9 @@ fn draw_list(
     frame.render_stateful_widget(List::new(items), inner, list);
     // the row a dragged one would land on: inside it, or a line above it
     if let Some((i, above)) = app.drag.as_ref().and_then(|d| d.to)
-        && let Some(y) = i.checked_sub(list.offset()).filter(|&y| y < usize::from(inner.height))
+        && let Some(y) = i
+            .checked_sub(list.offset())
+            .filter(|&y| y < usize::from(inner.height))
     {
         // a line between rows is the underline of the row before
         let (y, look) = match (above, y.checked_sub(1)) {
@@ -563,6 +569,8 @@ fn header(app: &App, row: &Row, selected: bool, width: usize) -> Line<'static> {
     let folded = app.config.collapsed.contains(&row.group);
     let color = if row.group == UNGROUPED {
         MUTED()
+    } else if row.group == ACTIVE {
+        GREEN()
     } else {
         BLUE()
     };
@@ -760,8 +768,10 @@ fn preview_text(app: &App, row: &Row, now: u64, size: (usize, usize)) -> Text<'s
         }
         lines.push(Line::from(""));
         lines.push(Line::from(" Enter  fold").fg(FAINT()));
-        lines.push(Line::from(" e      describe").fg(FAINT()));
-        if row.group != UNGROUPED {
+        if row.group != ACTIVE {
+            lines.push(Line::from(" e      describe").fg(FAINT()));
+        }
+        if !not_a_group(&row.group) {
             lines.push(Line::from(" J K    reorder").fg(FAINT()));
             lines.push(Line::from(" x      delete group").fg(FAINT()));
         }
@@ -1451,6 +1461,7 @@ mod tests {
     fn sample() -> App {
         let path = std::env::temp_dir().join(format!("cp-ui-{}.json", std::process::id()));
         let mut app = App::new(path, Config::default());
+        app.config.active = false; // these test the group layout; app.rs tests Active
         let sessions = ["working", "blocked", "done", "failed", "stopped"]
             .iter()
             .enumerate()

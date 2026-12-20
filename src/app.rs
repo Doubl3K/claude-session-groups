@@ -10,6 +10,14 @@ use crate::data::{self, Message, Msg, Session};
 
 /// Where sessions without a group of their own are listed. Always last.
 pub const UNGROUPED: &str = "Ungrouped";
+/// The section at the top with the sessions used in the last hour; `w` toggles it.
+pub const ACTIVE: &str = "Active";
+const ACTIVE_MS: u64 = 60 * 60 * 1000;
+
+/// Ungrouped and Active list sessions but are not groups you can change.
+pub fn not_a_group(group: &str) -> bool {
+    group == UNGROUPED || group == ACTIVE
+}
 
 pub struct Row {
     /// The full path, "parent/child".
@@ -42,8 +50,15 @@ pub struct Drag {
 
 /// What letting go of a dragged row does.
 enum Drop {
-    Session { key: String, group: String },
-    Group { from: String, to: String, before: Option<String> },
+    Session {
+        key: String,
+        group: String,
+    },
+    Group {
+        from: String,
+        to: String,
+        before: Option<String>,
+    },
 }
 
 pub enum Prompt {
@@ -168,6 +183,8 @@ pub struct App {
     removed: HashSet<String>,
     /// State of every session at the last update, to spot working -> done.
     previous: HashMap<String, String>,
+    /// When each session in Active joined it; newest on top, so rows never jump.
+    joined: HashMap<String, u64>,
     pub toasts: Vec<Toast>,
     /// Sessions whose row flashes until the cursor visits them.
     pub attention: HashMap<String, Attention>,
@@ -211,6 +228,7 @@ impl App {
             cli: Vec::new(),
             removed: HashSet::new(),
             previous: HashMap::new(),
+            joined: HashMap::new(),
             toasts: Vec::new(),
             attention: HashMap::new(),
             ring: false,
@@ -446,9 +464,17 @@ impl App {
     }
 
     /// What dropping `from` on `target` would do; an empty error means nothing.
-    fn plan(&self, from: &(String, Option<String>), target: &Row, above: bool) -> Result<Drop, String> {
+    fn plan(
+        &self,
+        from: &(String, Option<String>),
+        target: &Row,
+        above: bool,
+    ) -> Result<Drop, String> {
         let (group, key) = from;
         let t = &target.group;
+        if t == ACTIVE {
+            return Err("Active fills itself with the sessions of the last hour.".into());
+        }
         if let Some(key) = key {
             if t == group {
                 return Err(String::new());
@@ -458,8 +484,8 @@ impl App {
                 group: t.clone(),
             });
         }
-        if group == UNGROUPED {
-            return Err("Ungrouped is not a group, so it cannot be moved.".into());
+        if not_a_group(group) {
+            return Err(format!("{group} is not a group, so it cannot be moved."));
         }
         let parent = |g: &str| g.rsplit_once('/').map(|(p, _)| p.to_string());
         let (new_parent, before) = if above && t != UNGROUPED {
@@ -528,9 +554,15 @@ impl App {
     /// The visible rows; also puts `index` back on the selected one.
     pub fn rows(&mut self) -> Vec<Row> {
         let mut buckets: HashMap<String, Vec<Session>> = HashMap::new();
+        let now = data::now_ms();
+        let mut active = Vec::new();
         for s in self.sessions() {
             if self.config.hidden.contains(&s.key) || self.archived(&s.key) != self.archive {
                 continue;
+            }
+            let recent = s.state == "working" || now.saturating_sub(s.active) < ACTIVE_MS;
+            if self.config.active && !self.archive && recent {
+                active.push(s.clone());
             }
             buckets
                 .entry(self.group_of(&s.key).into())
@@ -554,6 +586,35 @@ impl App {
         let order: Vec<_> = tree(&shown).into_iter().chain(ungrouped).collect();
 
         let mut rows = Vec::new();
+        self.joined
+            .retain(|k, _| active.iter().any(|s| s.key == *k));
+        if !active.is_empty() {
+            for s in &active {
+                self.joined.entry(s.key.clone()).or_insert(now);
+            }
+            // ties (everything at start-up) fall back to the latest activity
+            active.sort_by_key(|s| std::cmp::Reverse((self.joined[&s.key], s.active)));
+            let mut counts = BTreeMap::new();
+            for s in &active {
+                *counts.entry(s.state.clone()).or_insert(0) += 1;
+            }
+            rows.push(Row {
+                group: ACTIVE.into(),
+                depth: 0,
+                label: ACTIVE.into(),
+                session: None,
+                states: counts.into_iter().collect(),
+            });
+            if !self.config.collapsed.iter().any(|c| c == ACTIVE) {
+                rows.extend(active.into_iter().map(|s| Row {
+                    group: ACTIVE.into(),
+                    depth: 0,
+                    label: String::new(),
+                    session: Some(s),
+                    states: Vec::new(),
+                }));
+            }
+        }
         for (group, depth, label) in order {
             // a group inside a folded one is out of sight
             if self
@@ -687,8 +748,12 @@ impl App {
             }
             KeyCode::Esc if self.archive => self.archive = false,
             KeyCode::Char('a') => match row {
-                Some(Row { group, .. }) if group == UNGROUPED => {
-                    self.message = "Ungrouped is not a group, so it cannot be archived.".into();
+                Some(Row {
+                    group,
+                    session: None,
+                    ..
+                }) if not_a_group(group) => {
+                    self.message = format!("{group} is not a group, so it cannot be archived.");
                 }
                 // archiving hides the whole group, so it asks first
                 Some(Row { group, .. }) if !self.archive => {
@@ -717,7 +782,11 @@ impl App {
                 let dir = row
                     .and_then(|r| r.session.as_ref())
                     .map_or_else(|| norm("."), |s| s.cwd.clone());
-                let group = row.map(|r| r.group.clone()).filter(|g| g != UNGROUPED);
+                let group = row.map(|r| match &r.session {
+                    Some(s) if r.group == ACTIVE => self.group_of(&s.key).to_string(),
+                    _ => r.group.clone(),
+                });
+                let group = group.filter(|g| !not_a_group(g));
                 self.input = Some(Input {
                     prompt: Prompt::Task { dir, group },
                     text: String::new(),
@@ -743,6 +812,10 @@ impl App {
                 }
                 _ => self.message = "Select a session to move.".into(),
             },
+            KeyCode::Char('e') if matches!(row, Some(Row { session: None, group, .. }) if group == ACTIVE) =>
+            {
+                self.message = "Active is the sessions used in the last hour; w hides it.".into();
+            }
             KeyCode::Char('e') if matches!(row, Some(Row { session: None, .. })) => {
                 let group = row.map(|r| r.group.clone()).unwrap_or_default();
                 let text = self.config.group_notes.get(&group).cloned();
@@ -842,7 +915,7 @@ impl App {
                     group,
                     session: None,
                     ..
-                }) if group != UNGROUPED => {
+                }) if !not_a_group(group) => {
                     let sessions = self
                         .sessions()
                         .iter()
@@ -881,6 +954,27 @@ impl App {
             KeyCode::Char('S') => {
                 self.message = format!("Sound {}.", on_off(!self.config.sound));
                 self.change(|c| c.sound = !c.sound);
+            }
+            // folds every group but Active; once all are folded it opens them again
+            KeyCode::Char('z') => {
+                let mut all: Vec<String> = self.config.groups.clone();
+                all.push(UNGROUPED.into());
+                let fold = all.iter().any(|g| !self.config.collapsed.contains(g));
+                if fold && let Some(r) = row.filter(|r| r.group != ACTIVE) {
+                    // the cursor's session is about to vanish: stay on its group's top group
+                    let top = r.group.split('/').next().unwrap_or(&r.group).to_string();
+                    self.cursor = Some((top, None));
+                }
+                self.change(|c| {
+                    c.collapsed.retain(|g| g == ACTIVE);
+                    if fold {
+                        c.collapsed.extend(all);
+                    }
+                });
+            }
+            KeyCode::Char('w') => {
+                self.message = format!("Active section {}.", on_off(!self.config.active));
+                self.change(|c| c.active = !c.active);
             }
             KeyCode::Char('U') => {
                 self.message = format!("Auto-update {}.", on_off(!self.config.auto_update));
@@ -1085,8 +1179,7 @@ impl App {
                 if group.is_empty() {
                     return Effect::None;
                 }
-                if self.config.groups.contains(&group)
-                    && archived_in(&self.config.archived, &group)
+                if self.config.groups.contains(&group) && archived_in(&self.config.archived, &group)
                 {
                     self.message =
                         format!("{group} already exists in the archive: Shift+A shows it.");
@@ -1231,7 +1324,12 @@ fn move_group(c: &mut Config, from: &str, to: &str, before: Option<&str>) {
         .unwrap_or(rest.len());
     rest.splice(at..at, moved.iter().filter_map(|g| rename(g)));
     c.groups = rest;
-    for g in c.assign.values_mut().chain(&mut c.collapsed).chain(&mut c.archived) {
+    for g in c
+        .assign
+        .values_mut()
+        .chain(&mut c.collapsed)
+        .chain(&mut c.archived)
+    {
         if let Some(new) = rename(g) {
             *g = new;
         }
@@ -1247,7 +1345,11 @@ fn describe(drop: &Drop) -> String {
     match drop {
         Drop::Session { group, .. } if group == UNGROUPED => "session to Ungrouped".into(),
         Drop::Session { group, .. } => format!("session into {group}"),
-        Drop::Group { to, before: Some(b), .. } => format!("{to} above {b}"),
+        Drop::Group {
+            to,
+            before: Some(b),
+            ..
+        } => format!("{to} above {b}"),
         Drop::Group { from, to, .. } => format!("{from} → {to}"),
     }
 }
@@ -1364,6 +1466,39 @@ mod tests {
         (app, dir)
     }
 
+    #[test]
+    fn active_lists_the_last_hour_on_top_and_toggles() {
+        let mut recent = session("r", "done");
+        recent.active = data::now_ms() - 10 * 60 * 1000;
+        let (mut app, dir) = app(
+            "active",
+            vec![session("old", "done"), recent, session("w", "working")],
+        );
+        let rows = app.rows();
+        assert_eq!(rows[0].label, ACTIVE);
+        let keys: Vec<_> = rows
+            .iter()
+            .take_while(|r| r.group == ACTIVE)
+            .filter_map(|r| r.session.as_ref())
+            .map(|s| s.key.as_str())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&"r") && keys.contains(&"w") && !keys.contains(&"old"));
+        // nothing can be dropped onto it, and it is no group to archive
+        drag(&mut app, rows.len() - 1, 0, false);
+        assert!(app.config.assign.is_empty());
+        // z folds everything but Active, and again opens it all
+        app.change(|c| c.groups = vec!["G".into()]);
+        chr(&mut app, 'z');
+        let rows = app.rows();
+        assert!(rows.iter().filter(|r| r.session.is_some()).all(|r| r.group == ACTIVE));
+        chr(&mut app, 'z');
+        assert!(app.config.collapsed.is_empty());
+        chr(&mut app, 'w');
+        assert!(app.rows().iter().all(|r| r.group != ACTIVE));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Drags row `from` onto row `to` and lets go.
     fn drag(app: &mut App, from: usize, to: usize, left: bool) {
         let rows = app.rows();
@@ -1380,7 +1515,10 @@ mod tests {
             c.assign.insert("s1".into(), "B/C".into());
             c.group_notes.insert("B/C".into(), "note".into());
         });
-        assert_eq!(layout(&mut app), ["[A]", "[B]", "[B/C]", "s1", "[Ungrouped]", "s2"]);
+        assert_eq!(
+            layout(&mut app),
+            ["[A]", "[B]", "[B/C]", "s1", "[Ungrouped]", "s2"]
+        );
         // a session onto a header goes into that group
         drag(&mut app, 5, 0, false);
         assert_eq!(layout(&mut app), ["[A]", "s2", "[B]", "[B/C]", "s1"]);
