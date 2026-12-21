@@ -148,6 +148,7 @@ const AGE_COLUMN: usize = 6;
 const KEYS: &[(&str, &str)] = &[
     ("↑ ↓  j k", "Move"),
     ("Enter  Space  →", "Open a session · fold a group"),
+    ("Ctrl+F", "Search names, tags, groups, descriptions"),
     ("n", "New group; a/b puts b inside a, Tab completes"),
     ("m", "Move the session into a group"),
     ("Mouse drag", "Onto a group: into it · left edge: above it"),
@@ -353,7 +354,9 @@ fn draw_list(
     frame.render_widget(block, area);
 
     if rows.is_empty() {
-        let text = if app.archive {
+        let text = if app.query().is_some() {
+            vec![Line::from("No matches").fg(MUTED())]
+        } else if app.archive {
             vec![
                 Line::from("The archive is empty").fg(MUTED()),
                 Line::from(""),
@@ -376,8 +379,10 @@ fn draw_list(
     }
 
     let width = usize::from(inner.width);
+    let flat = app.query().is_some();
     let items = rows.iter().enumerate().map(|(i, row)| {
         let at = At {
+            flat,
             selected: i == app.index,
             width,
             time,
@@ -431,6 +436,8 @@ fn state_look(state: &str) -> (&'static str, Color) {
 /// Where a row is drawn and when.
 #[derive(Clone, Copy)]
 struct At {
+    /// Search results: no tree, so the row names its group itself.
+    flat: bool,
     selected: bool,
     width: usize,
     /// Unix milliseconds and the animation step they fall in.
@@ -500,6 +507,7 @@ fn flash(kind: Kind, step: u64) -> Option<Color> {
 
 fn line(app: &App, row: &Row, next: Option<&Row>, at: At) -> Line<'static> {
     let At {
+        flat,
         selected,
         width,
         time: (now, step),
@@ -517,7 +525,12 @@ fn line(app: &App, row: &Row, next: Option<&Row>, at: At) -> Line<'static> {
         Span::raw(" ")
     };
     let last = next.is_none_or(|r| r.session.is_none());
-    let guide = Span::styled(if last { " ╰─ " } else { " ├─ " }, Style::new().fg(FAINT()));
+    let guide = match (flat, last) {
+        (true, _) => "    ",
+        (_, true) => " ╰─ ",
+        _ => " ├─ ",
+    };
+    let guide = Span::styled(guide, Style::new().fg(FAINT()));
     let name_style = if warm {
         Style::new().fg(FG()).bold()
     } else {
@@ -529,9 +542,12 @@ fn line(app: &App, row: &Row, next: Option<&Row>, at: At) -> Line<'static> {
     let name = fit(&s.name, room.saturating_sub(tag.len()));
     let used = Line::from(format!("{name}{tag}")).width();
     // tags take whatever the name leaves over, when that is enough to read
-    let chips: Vec<String> = app.config.tags.get(&s.key).map_or_else(Vec::new, |tags| {
+    let mut chips: Vec<String> = app.config.tags.get(&s.key).map_or_else(Vec::new, |tags| {
         tags.iter().map(|t| format!("#{t}")).collect()
     });
+    if flat {
+        chips.insert(0, format!("▸ {}", row.group));
+    }
     let left = room.saturating_sub(used);
     let chips = if chips.is_empty() || left < 5 {
         String::new()
@@ -1354,6 +1370,7 @@ fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area:
             let footer = " y confirm · any other key cancels ";
             return draw_confirm(frame, "Archive group", group, detail, footer, area);
         }
+        Prompt::Find { .. } => ("🔍".to_string(), false),
         Prompt::NewGroup => ("New group (a/b nests it)".to_string(), true),
         Prompt::Move { .. } => ("Move to group".to_string(), true),
         Prompt::Rename { .. } => ("Rename session".to_string(), false),
@@ -1369,12 +1386,19 @@ fn draw_prompt(frame: &mut Frame, input: &Input, suggestion: Option<&str>, area:
             return draw_task(frame, &title, &input.text, line);
         }
     };
-    let hint = if completes {
+    let find = matches!(input.prompt, Prompt::Find { .. });
+    let hint = if find {
+        " ↑ ↓ move · Enter open · Esc back "
+    } else if completes {
         " Tab complete · Enter ok · Esc cancel "
     } else {
         " Enter ok · Esc cancel "
     };
-    let head = format!(" {title} ❯ ");
+    let head = if find {
+        format!(" {title} ")
+    } else {
+        format!(" {title} ❯ ")
+    };
     let hint_w = Line::from(hint).width();
     let head_w = Line::from(head.as_str()).width();
     // room for the text and the cursor; the hint gives way on a narrow terminal
@@ -1542,6 +1566,31 @@ mod tests {
     }
 
     #[test]
+    fn search_shows_the_glass_and_only_matches() {
+        let mut app = sample();
+        app.input = Some(Input {
+            prompt: Prompt::Find { from: None },
+            text: "numbr 3".into(),
+        });
+        let screen = render(&mut app, 220, 24);
+        for expected in [
+            "🔍",
+            "numbr 3",
+            "session number 3",
+            "▸ Ungrouped",
+            "Enter open",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "missing {expected:?} in\n{screen}"
+            );
+        }
+        assert!(!screen.contains("session number 1"), "{screen}");
+        app.input.as_mut().unwrap().text = "zzz".into();
+        assert!(render(&mut app, 140, 24).contains("No matches"));
+    }
+
+    #[test]
     fn shows_groups_states_and_the_preview() {
         let mut app = sample();
         let screen = render(&mut app, 140, 24);
@@ -1655,6 +1704,7 @@ mod tests {
         app.attention.insert("id1".into(), waiting(Kind::Input));
         let rows = app.rows();
         let at = |step| At {
+            flat: false,
             selected: false,
             width: 100,
             time: (now_ms(), step),

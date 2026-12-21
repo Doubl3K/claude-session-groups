@@ -8,6 +8,7 @@ mod attach;
 mod config;
 mod data;
 mod notify;
+mod search;
 mod ui;
 mod update;
 

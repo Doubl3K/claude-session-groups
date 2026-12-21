@@ -7,6 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::{self, Config, complete_dir, norm, short};
 use crate::data::{self, Message, Msg, Session};
+use crate::search::Query;
 
 /// Where sessions without a group of their own are listed. Always last.
 pub const UNGROUPED: &str = "Ungrouped";
@@ -62,6 +63,11 @@ enum Drop {
 }
 
 pub enum Prompt {
+    /// Filters the list while typing.
+    Find {
+        /// Where the cursor was; Esc goes back there.
+        from: Option<(String, Option<String>)>,
+    },
     NewGroup,
     StartDir,
     Task {
@@ -551,8 +557,62 @@ impl App {
             })
     }
 
+    /// What Ctrl+F looks for; `None` while nothing is typed, which shows everything.
+    pub fn query(&self) -> Option<Query> {
+        match &self.input {
+            Some(Input {
+                prompt: Prompt::Find { .. },
+                text,
+            }) => Query::new(text),
+            _ => None,
+        }
+    }
+
+    /// The matches as a flat list, closest first, then latest used. Folded groups count.
+    fn matches(&self, query: &Query) -> Vec<Row> {
+        let c = &self.config;
+        let mut found: Vec<(usize, Row)> = Vec::new();
+        for s in self.sessions() {
+            if c.hidden.contains(&s.key) || self.archived(&s.key) != self.archive {
+                continue;
+            }
+            let group = self.group_of(&s.key);
+            let tags = c.tags.get(&s.key).map(|t| t.join(" "));
+            let note = c.notes.get(&s.key).map_or("", String::as_str);
+            let rest = format!("{}\n{group}\n{note}", tags.unwrap_or_default());
+            if let Some(score) = query.score(&s.name, &rest) {
+                let row = Row {
+                    group: group.into(),
+                    depth: 0,
+                    label: String::new(),
+                    session: Some(s),
+                    states: Vec::new(),
+                };
+                found.push((score, row));
+            }
+        }
+        found.sort_by_key(|(score, row)| {
+            let active = row.session.as_ref().map_or(0, |s| s.active);
+            (*score, std::cmp::Reverse(active))
+        });
+        found.into_iter().map(|(_, row)| row).collect()
+    }
+
     /// The visible rows; also puts `index` back on the selected one.
     pub fn rows(&mut self) -> Vec<Row> {
+        let rows = match self.query() {
+            Some(query) => self.matches(&query),
+            None => self.tree_rows(),
+        };
+        self.index = rows
+            .iter()
+            .position(|r| Some(r.id()) == self.cursor)
+            .unwrap_or_else(|| self.index.min(rows.len().saturating_sub(1)));
+        self.cursor = rows.get(self.index).map(Row::id);
+        rows
+    }
+
+    fn tree_rows(&mut self) -> Vec<Row> {
         let mut buckets: HashMap<String, Vec<Session>> = HashMap::new();
         let now = data::now_ms();
         let mut active = Vec::new();
@@ -653,11 +713,6 @@ impl App {
                 }));
             }
         }
-        self.index = rows
-            .iter()
-            .position(|r| Some(r.id()) == self.cursor)
-            .unwrap_or_else(|| self.index.min(rows.len().saturating_sub(1)));
-        self.cursor = rows.get(self.index).map(Row::id);
         rows
     }
 
@@ -698,6 +753,14 @@ impl App {
                     self.change(|c| config::set(&mut c.hidden, &s.key, true));
                 }
             }
+            KeyCode::Char('f') if ctrl => {
+                self.input = Some(Input {
+                    prompt: Prompt::Find {
+                        from: self.cursor.clone(),
+                    },
+                    text: String::new(),
+                });
+            }
             KeyCode::Char('H') => {
                 self.message = format!("{} hidden sessions shown again.", self.config.hidden.len());
                 self.change(|c| c.hidden.clear());
@@ -722,16 +785,7 @@ impl App {
                 }
                 Some(Row {
                     session: Some(s), ..
-                }) => match &s.id {
-                    Some(id) => {
-                        self.attention.remove(&s.key);
-                        return Effect::Attach(id.clone());
-                    }
-                    None => {
-                        self.message =
-                            "Interactive session: use its own terminal, or /bg it there.".into();
-                    }
-                },
+                }) => return self.open(s),
                 None => {}
             },
             // a new group or session would appear in the main list, out of sight from here
@@ -1056,6 +1110,7 @@ impl App {
                 .text
                 .extend(text.chars().filter(|c| *c == '\n' || !c.is_control()));
         }
+        self.search_changed();
     }
 
     /// The groups inside go too; their sessions fall back to Ungrouped.
@@ -1067,6 +1122,89 @@ impl App {
             c.collapsed.retain(|g| !under(g, group));
             c.archived.retain(|g| !under(g, group));
         });
+    }
+
+    fn open(&mut self, s: &Session) -> Effect {
+        match &s.id {
+            Some(id) => {
+                self.attention.remove(&s.key);
+                Effect::Attach(id.clone())
+            }
+            None => {
+                self.message = "Interactive session: use its own terminal, or /bg it there.".into();
+                Effect::None
+            }
+        }
+    }
+
+    /// After an edit of the search text: the best match is selected, and with nothing
+    /// left to search for the cursor is back where it was.
+    fn search_changed(&mut self) {
+        let searching = self.query().is_some();
+        if let Some(Input {
+            prompt: Prompt::Find { from },
+            ..
+        }) = &self.input
+        {
+            self.cursor = from.clone().filter(|_| !searching);
+            self.index = 0;
+        }
+    }
+
+    /// The keys a search has beyond typing; `None` leaves the key to the text field.
+    fn find_key(&mut self, code: KeyCode, ctrl: bool) -> Option<Effect> {
+        let Some(Input {
+            prompt: Prompt::Find { from },
+            ..
+        }) = &self.input
+        else {
+            return None;
+        };
+        let from = from.clone();
+        match code {
+            KeyCode::Esc => {
+                self.input = None;
+                self.cursor = from;
+            }
+            KeyCode::Down | KeyCode::Up | KeyCode::Char('n' | 'p')
+                if ctrl || !matches!(code, KeyCode::Char(_)) =>
+            {
+                let rows = self.rows();
+                let to = match code {
+                    KeyCode::Down | KeyCode::Char('n') => self.index + 1,
+                    _ => self.index.saturating_sub(1),
+                };
+                self.select(&rows, to);
+            }
+            KeyCode::Enter => {
+                let rows = self.rows();
+                let searching = self.query().is_some();
+                let row = rows.get(self.index);
+                let Some((row, s)) = row.and_then(|r| Some((r, r.session.as_ref()?))) else {
+                    return Some(Effect::None); // no match: keep typing
+                };
+                self.input = None;
+                if searching {
+                    self.reveal(&row.group, &s.key);
+                }
+                return Some(self.open(s));
+            }
+            _ => return None,
+        }
+        Some(Effect::None)
+    }
+
+    /// Puts the cursor on a session in the full list: in Active when it is there, else
+    /// in its group, which is unfolded like nvim opens folds on a search hit.
+    fn reveal(&mut self, group: &str, key: &str) {
+        self.cursor = Some((ACTIVE.into(), Some(key.into())));
+        if self.tree_rows().iter().any(|r| Some(r.id()) == self.cursor) {
+            return;
+        }
+        self.cursor = Some((group.into(), Some(key.into())));
+        if self.config.collapsed.iter().any(|g| under(group, g)) {
+            self.change(|c| c.collapsed.retain(|g| !under(group, g)));
+        }
     }
 
     // shortcut: edits at the end of the line only; add a cursor if long tasks hurt
@@ -1099,6 +1237,9 @@ impl App {
             self.input = None;
             return Effect::None;
         }
+        if let Some(effect) = self.find_key(code, ctrl) {
+            return effect;
+        }
         let Some(input) = &mut self.input else {
             return Effect::None;
         };
@@ -1122,8 +1263,9 @@ impl App {
                 _ => {}
             },
             KeyCode::Char(c) if !ctrl => input.text.push(c),
-            _ => {}
+            _ => return Effect::None,
         }
+        self.search_changed();
         Effect::None
     }
 
@@ -1224,8 +1366,9 @@ impl App {
                     self.message = format!("not a directory: {dir}");
                 }
             }
-            // handled above
-            Prompt::Remove { .. }
+            // handled above, Find in `find_key`
+            Prompt::Find { .. }
+            | Prompt::Remove { .. }
             | Prompt::DeleteGroup { .. }
             | Prompt::ArchiveGroup { .. }
             | Prompt::Rename { .. }
@@ -1483,6 +1626,67 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_f_shows_only_matches_and_esc_goes_back() {
+        let named = |key: &str, name: &str| Session {
+            name: name.into(),
+            ..session(key, "done")
+        };
+        let sessions = vec![
+            named("a", "Stream overlay"),
+            named("b", "Overlap check"),
+            named("c", "Desk cables"),
+        ];
+        let (mut app, dir) = app("find", sessions);
+        app.change(|c| {
+            c.groups = vec!["G".into(), "G/Sub".into()];
+            c.assign.insert("a".into(), "G/Sub".into());
+            c.collapsed = vec!["G".into(), "G/Sub".into()];
+        });
+        let shown = |app: &mut App| -> Vec<String> {
+            let rows = app.rows();
+            rows.iter()
+                .map(|r| r.session.as_ref().map_or("-", |s| &s.key).into())
+                .collect()
+        };
+        let last = app.rows().len() - 1;
+        let rows = app.rows();
+        app.select(&rows, last);
+        let (before, cursor) = (shown(&mut app), app.cursor.clone());
+        let find = |app: &mut App, text: &str| {
+            app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+            text.chars().for_each(|c| drop(chr(app, c)));
+        };
+
+        find(&mut app, "");
+        assert_eq!(shown(&mut app), before); // nothing typed: nothing filtered
+        chr(&mut app, 'q'); // a letter, not a command
+        assert!(shown(&mut app).is_empty());
+        assert!(matches!(press(&mut app, KeyCode::Enter), Effect::None));
+        assert!(app.input.is_some()); // no match: Enter keeps the search open
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!((shown(&mut app), &app.cursor), (before.clone(), &cursor));
+        press(&mut app, KeyCode::Esc);
+
+        // both are close, the exact one is first, also out of a folded group
+        find(&mut app, "overlay");
+        assert_eq!(shown(&mut app), ["a", "b"]);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.index, 1);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!((shown(&mut app), &app.cursor), (before, &cursor));
+
+        // a typo still finds it; Enter opens it and unfolds the way to it
+        find(&mut app, "overlqy stream");
+        assert_eq!(shown(&mut app), ["a"]);
+        let effect = press(&mut app, KeyCode::Enter);
+        assert!(matches!(effect, Effect::Attach(id) if id == "a"));
+        assert!(app.input.is_none() && app.config.collapsed.is_empty());
+        let rows = app.rows();
+        assert_eq!(rows[app.index].session.as_ref().unwrap().key, "a");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn active_lists_the_last_hour_on_top_and_toggles() {
         let mut recent = session("r", "done");
         recent.active = data::now_ms() - 10 * 60 * 1000;
@@ -1507,7 +1711,11 @@ mod tests {
         app.change(|c| c.groups = vec!["G".into()]);
         chr(&mut app, 'z');
         let rows = app.rows();
-        assert!(rows.iter().filter(|r| r.session.is_some()).all(|r| r.group == ACTIVE));
+        assert!(
+            rows.iter()
+                .filter(|r| r.session.is_some())
+                .all(|r| r.group == ACTIVE)
+        );
         chr(&mut app, 'z');
         assert!(app.config.collapsed.is_empty());
         // Z folds the same, and the next Z brings back the folds from before

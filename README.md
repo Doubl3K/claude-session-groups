@@ -24,6 +24,10 @@ only match sessions that exist on both.
 | ↑ ↓ / j k | Move |
 | Enter / Space | Fold or unfold a group, or open a session |
 | → | Open a session, or unfold a group (it never folds one) |
+| Ctrl+F | Search names, tags, groups and descriptions while you type, folded groups included. Small typos are fine (Levenshtein distance: 1 in words of 4 to 6 letters, 2 in longer ones), closest match first. ↑ ↓ move, Enter opens the session, Esc goes back to where you were |
+| w | Show or hide the Active section: sessions of the last hour, on top |
+| z | Fold all groups but Active, or open them all again |
+| Z | Fold all groups but Active; again brings back the folds from before |
 | n | New empty group. `a/b` makes b a subgroup of a (missing parents are created). Tab takes the grey suggestion: a name that starts with what you typed, else the closest one by edit distance |
 | m | Move the session into a group (new names create the group, Tab completes, `Ungrouped` clears it) |
 | J / K | Move the selected group header down / up |
