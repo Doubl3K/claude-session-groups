@@ -955,20 +955,36 @@ impl App {
                 self.message = format!("Sound {}.", on_off(!self.config.sound));
                 self.change(|c| c.sound = !c.sound);
             }
-            // folds every group but Active; once all are folded it opens them again
-            KeyCode::Char('z') => {
+            // z folds every group but Active; once all are folded it opens them all.
+            // Z folds the same way, and the next Z brings back the folds from before.
+            KeyCode::Char(c @ ('z' | 'Z')) => {
                 let mut all: Vec<String> = self.config.groups.clone();
                 all.push(UNGROUPED.into());
-                let fold = all.iter().any(|g| !self.config.collapsed.contains(g));
+                let fold = if c == 'Z' {
+                    self.config.folded_from.is_none()
+                } else {
+                    all.iter().any(|g| !self.config.collapsed.contains(g))
+                };
                 if fold && let Some(r) = row.filter(|r| r.group != ACTIVE) {
                     // the cursor's session is about to vanish: stay on its group's top group
                     let top = r.group.split('/').next().unwrap_or(&r.group).to_string();
                     self.cursor = Some((top, None));
                 }
-                self.change(|c| {
-                    c.collapsed.retain(|g| g == ACTIVE);
-                    if fold {
-                        c.collapsed.extend(all);
+                self.change(|cfg| {
+                    let before = std::mem::take(&mut cfg.collapsed);
+                    let active = before.iter().any(|g| g == ACTIVE);
+                    cfg.collapsed = match (c, fold) {
+                        ('Z', false) => cfg.folded_from.take().unwrap_or_default(),
+                        (_, true) => all,
+                        _ => Vec::new(),
+                    };
+                    if c == 'Z' && fold {
+                        cfg.folded_from = Some(before);
+                    }
+                    // Active keeps whatever fold it has now
+                    cfg.collapsed.retain(|g| g != ACTIVE);
+                    if active {
+                        cfg.collapsed.push(ACTIVE.into());
                     }
                 });
             }
@@ -1494,6 +1510,13 @@ mod tests {
         assert!(rows.iter().filter(|r| r.session.is_some()).all(|r| r.group == ACTIVE));
         chr(&mut app, 'z');
         assert!(app.config.collapsed.is_empty());
+        // Z folds the same, and the next Z brings back the folds from before
+        app.change(|c| c.collapsed = vec!["G".into()]);
+        chr(&mut app, 'Z');
+        assert!(app.config.collapsed.contains(&UNGROUPED.to_string()));
+        chr(&mut app, 'Z');
+        assert_eq!(app.config.collapsed, vec!["G".to_string()]);
+        assert!(app.config.folded_from.is_none());
         chr(&mut app, 'w');
         assert!(app.rows().iter().all(|r| r.group != ACTIVE));
         let _ = std::fs::remove_dir_all(dir);

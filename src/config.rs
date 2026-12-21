@@ -55,6 +55,9 @@ pub struct Config {
     /// Pull, build and install new versions of the default branch in the background.
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// The folds from before Z folded everything; the next Z puts them back.
+    #[serde(default)]
+    pub folded_from: Option<Vec<String>>,
     /// Show the Active section: sessions used in the last hour, on top.
     #[serde(default = "yes")]
     pub active: bool,

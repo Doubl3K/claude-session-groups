@@ -157,6 +157,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+H  ⌫", "Hide the session"),
     ("H", "Show all hidden sessions"),
     ("z", "Fold all groups but Active · open them again"),
+    ("Z", "Fold all but Active · back to the folds from before"),
     ("w", "Show · hide Active: sessions of the last hour, on top"),
     (
         "r  t  e",
